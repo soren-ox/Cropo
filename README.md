@@ -4,6 +4,16 @@
 <h1 align="center">Cropo</h1>
 <p align="center"><strong>Capture a region. Mark it up. Keep it in view.</strong></p>
 <p align="center">
+  <a href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9/Cropo-0.5.9-LiquidGlass.zip"><img src="./download-windows.svg" width="284" height="52" alt="Download Cropo for Windows x64 (ZIP)"></a>
+</p>
+<p align="center">
+  <strong>v0.5.9 preview</strong> · Windows 10 / 11 x64 · Portable ZIP · 71.6 MiB
+  <br>
+  <a href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9/Cropo-0.5.9-source.zip"><strong>Download application source (ZIP)</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9">Release notes and SHA-256</a>
+</p>
+<p align="center">
   <a href="./Cropo-0.5.9-motion.mp4"><strong>▶ Watch the 22-second demo</strong></a>
   &nbsp; · &nbsp;
   <a href="https://github.com/soren-ox/Cropo/raw/refs/heads/main/Cropo-0.5.9-motion.mp4">Download MP4 (4.8 MB)</a>
@@ -11,11 +21,17 @@
 
 Cropo is a screenshot and screen recording tool for Windows 10 and 11. Pin a reference above your work, draw on it, or copy text from an image without leaving your desktop.
 
+**Get started.** Extract the entire ZIP to a writable folder, open `Cropo-0.5.9`, and run `Cropo.exe`. No installer is required. The interface is in Chinese. To upgrade, quit Cropo from the system tray and back up your existing `data` folder first.
+
+**Build from source.** Download [Cropo-0.5.9-source.zip](https://github.com/soren-ox/Cropo/releases/download/v0.5.9/Cropo-0.5.9-source.zip) for the complete C++ and Qt project, resources, tests, and third-party notices. You can also [browse the code](framecap/src), read the [build instructions](framecap/README.md), or review the [third-party notices](framecap/THIRD_PARTY.md). The automatic GitHub archives contain the files in this repository at the tagged commit.
+
 ## Liquid Glass in motion
 
 **Liquid Glass · v0.5.9 preview** &nbsp; / &nbsp; 960 × 856 &nbsp; / &nbsp; 40 fps &nbsp; / &nbsp; Silent · Chinese interface
 
 Watch the colored bands bend at the edges of the panel as the black logo turns. The demo then moves through shortcut settings, the motion and transparency controls, the annotation toolbar, and the tray menu.
+
+<p align="center"><a href="./Cropo-0.5.9-motion.mp4"><img src="./preview.png" alt="Cropo refracting colored bands behind its main panel" width="640"></a></p>
 
 ## From capture to reference
 

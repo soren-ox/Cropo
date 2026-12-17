@@ -1,0 +1,12 @@
+# Keep the original checksums of the imported sources and upstream notices.
+framecap/** -text
+*.png binary
+*.ico binary
+*.ttf binary
+*.woff2 binary
+*.mp4 binary
+*.zip binary
+/.gitattributes text eol=lf
+/.gitignore text eol=lf
+/README.md text eol=lf
+/docs/*.md text eol=lf

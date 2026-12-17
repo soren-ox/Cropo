@@ -1,0 +1,37 @@
+# Local SDK, binaries and CMake output
+/work/
+/outputs/
+/release/
+build/
+build-*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+*.obj
+*.o
+*.pdb
+*.exe
+*.dll
+*.zip
+*.mp4
+*.log
+*.dmp
+# Local configuration and capture history
+data/
+history/
+settings.ini
+state.json
+state.previous.json
+.env
+.env.*
+*.pem
+*.key
+# Editors and tooling
+.vs/
+.vscode/
+.idea/
+*.user
+Thumbs.db
+__pycache__/
+*.pyc
+.venv/

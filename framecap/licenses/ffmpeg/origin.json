@@ -1,0 +1,9 @@
+{
+  "binary_source": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip",
+  "archive_sha256": "cf404c5befeadc9ab4fa62fc42154d6f6370513299b4bd1b5aed191873f5103b",
+  "executable_sha256": "363e8a832134073c3a338456d488ae93ff349e92fa75a207e3214e4a0871eca1",
+  "ffmpeg_version": "N-127941-g303510f9d1-20261022",
+  "ffmpeg_source": "https://github.com/FFmpeg/FFmpeg/tree/303510f9d1",
+  "build_scripts": "https://github.com/BtbN/FFmpeg-Builds",
+  "license": "LGPL-3.0; separate unmodified process; user may replace tools/ffmpeg.exe"
+}

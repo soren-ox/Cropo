@@ -1,0 +1,154 @@
+{
+  "repository": "qt/qtbase",
+  "ref": "v6.8.3",
+  "files": [
+    {
+      "name": "AFL-2.1.txt",
+      "git_blob_sha1": "011d6d489bca75a655649e477efb3cb06e1c8007"
+    },
+    {
+      "name": "Apache-2.0.txt",
+      "git_blob_sha1": "136d90045663ab0acaeff2a3ecf0013c968de8c9"
+    },
+    {
+      "name": "BSD-2-Clause.txt",
+      "git_blob_sha1": "7e7fb71e0fce53ef1661277c5b4503c6e049a615"
+    },
+    {
+      "name": "BSD-3-Clause.txt",
+      "git_blob_sha1": "b91bbd89468099ae5c3028f176783976ca538187"
+    },
+    {
+      "name": "BSD-4-Clause.txt",
+      "git_blob_sha1": "965aab0ef12f482d55d215fbf8d10595cf2a9618"
+    },
+    {
+      "name": "BSL-1.0.txt",
+      "git_blob_sha1": "9cc4741747a0f8d7e107a74cae898a69ad25fd21"
+    },
+    {
+      "name": "Bitstream-Vera.txt",
+      "git_blob_sha1": "df52c1709bea171104d41bf084313ea434858423"
+    },
+    {
+      "name": "CC0-1.0.txt",
+      "git_blob_sha1": "0e259d42c996742e9e3cba14c677129b2c1b6311"
+    },
+    {
+      "name": "FTL.txt",
+      "git_blob_sha1": "c406d150fa57aaf7a5b950b6cf302daeba1d0bb9"
+    },
+    {
+      "name": "GFDL-1.3-no-invariants-only.txt",
+      "git_blob_sha1": "857214dd84593e0bacaac0211d76de0b69f2fa18"
+    },
+    {
+      "name": "GPL-2.0-only.txt",
+      "git_blob_sha1": "d159169d1050894d3ea3b98e1c965c4058208fe1"
+    },
+    {
+      "name": "GPL-2.0-or-later.txt",
+      "git_blob_sha1": "d159169d1050894d3ea3b98e1c965c4058208fe1"
+    },
+    {
+      "name": "GPL-3.0-only.txt",
+      "git_blob_sha1": "94a9ed024d3859793618152ea559a168bbcbb5e2"
+    },
+    {
+      "name": "HPND.txt",
+      "git_blob_sha1": "e54a695e16e145af42c1d514edc2652596427115"
+    },
+    {
+      "name": "IJG.txt",
+      "git_blob_sha1": "eec5341d1c4e9ded532479684d061ffe3f6915b2"
+    },
+    {
+      "name": "IPL-1.0.txt",
+      "git_blob_sha1": "b779b1402a4a7c33310aa3c908f53bff5c004be4"
+    },
+    {
+      "name": "Imlib2.txt",
+      "git_blob_sha1": "b8430d80a3fcf6f8facb955e2fb0b1b769615794"
+    },
+    {
+      "name": "LGPL-3.0-only.txt",
+      "git_blob_sha1": "65c5ca88a67c30becee01c5a8816d964b03862f9"
+    },
+    {
+      "name": "Libpng.txt",
+      "git_blob_sha1": "81c1c4dd534fdd23ea97bdcfc7dcdc9cd46f3576"
+    },
+    {
+      "name": "LicenseRef-BSD-3-Clause-with-PCRE2-Binary-Like-Packages-Exception.txt",
+      "git_blob_sha1": "9f4ae05fa5c02955713964a0f88a6bb67ad03be5"
+    },
+    {
+      "name": "LicenseRef-ICC-License.txt",
+      "git_blob_sha1": "e25b1d39f1ee489362fe15dae6b01b9522735dc7"
+    },
+    {
+      "name": "LicenseRef-Lcs-Telegraphics.txt",
+      "git_blob_sha1": "6c03ad2aff71b8e39a282376bbd20179f5befbc5"
+    },
+    {
+      "name": "LicenseRef-Qt-Commercial.txt",
+      "git_blob_sha1": "825b1f358b1f42d762112defbf0a193c9d968488"
+    },
+    {
+      "name": "LicenseRef-SHA1-Public-Domain.txt",
+      "git_blob_sha1": "2ebbf9a78ad592c705e5b6e22e20cfb8f1d11abf"
+    },
+    {
+      "name": "Linux-syscall-note.txt",
+      "git_blob_sha1": "82054e66953e0ebf83c4a61bfc1deaaddf755c80"
+    },
+    {
+      "name": "MIT-Khronos-old.txt",
+      "git_blob_sha1": "06d18a567301e6e35d4a7c5fa7b443cb1ac66ea9"
+    },
+    {
+      "name": "MIT-open-group.txt",
+      "git_blob_sha1": "8b6789ae03ca8e0791f422c4ba656faf2b1f0221"
+    },
+    {
+      "name": "MIT.txt",
+      "git_blob_sha1": "bc65af3cbd380a2b5e6b3f37d359d3c51ff0fa71"
+    },
+    {
+      "name": "MPL-2.0.txt",
+      "git_blob_sha1": "d0a1fa1482eea82e19510e7920cbe3a03e41f691"
+    },
+    {
+      "name": "Qt-GPL-exception-1.0.txt",
+      "git_blob_sha1": "d0322bf0e4e1d484d35cc6a1d96fa2b65b9d579b"
+    },
+    {
+      "name": "SPL-1.0.txt",
+      "git_blob_sha1": "55c5da3447a1e689bafe435dda2768f968f41f2e"
+    },
+    {
+      "name": "Unicode-3.0.txt",
+      "git_blob_sha1": "739715c45cf49d00f3b3832cb353f8ffd385eb22"
+    },
+    {
+      "name": "X11.txt",
+      "git_blob_sha1": "e1cd1e01e60d42aa148a95f0fe318cc1a17480f6"
+    },
+    {
+      "name": "Xerox.txt",
+      "git_blob_sha1": "481d3b1493661f7f04e6792c6099c2bada95279b"
+    },
+    {
+      "name": "Zlib.txt",
+      "git_blob_sha1": "9c57e18006ec54be5d52d0bd4ff04cd5432c975f"
+    },
+    {
+      "name": "blessing.txt",
+      "git_blob_sha1": "7a1b711a6b86f81b9b3943340f9f47c5a612f2f0"
+    },
+    {
+      "name": "libpng-2.0.txt",
+      "git_blob_sha1": "25f298f0fcfd8757bbd9a6386d8fcb2d644cfce9"
+    }
+  ]
+}
