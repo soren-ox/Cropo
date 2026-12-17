@@ -47,3 +47,11 @@ Watch the colored bands bend at the edges of the panel as the black logo turns. 
 Cropo samples the background beneath each panel and bends it near the rounded edges. Text and icons are drawn separately so they stay sharp as the background moves. The interface uses Qt Widgets and Direct3D 11, with a software fallback.
 
 The visual design draws on the [Liquid Glass UI design system](https://liquidglass.onemorethink.dev/docs) and its [component examples](https://github.com/bilalgursen/liquid-glass). The Latin typeface is [Geist](https://github.com/vercel/geist-font).
+
+## Contributors
+
+<p>
+  <a href="https://github.com/soren-ox"><img src="https://avatars.githubusercontent.com/u/290888445?v=4&amp;s=80" width="32" height="32" align="middle" alt=""> <strong>@soren-ox</strong></a>
+  &nbsp; &nbsp;
+  <a href="https://github.com/xwdeth-prog"><img src="https://avatars.githubusercontent.com/u/342833483?v=4&amp;s=80" width="32" height="32" align="middle" alt=""> <strong>@xwdeth-prog</strong></a>
+</p>

@@ -52,6 +52,11 @@ details[open]>summary:after{content:"−"}
 details p,.intro details p{max-width:58ch;margin:12px 1em 0 0}
 details code{display:block;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,Consolas,monospace;padding:10px 0}
 .help{min-width:0}
+.credits{display:flex;flex-wrap:wrap;align-items:center;gap:16px 28px;padding-bottom:34px}
+.credits h2{font-size:19px;letter-spacing:-.025em;font-weight:610;margin-right:6px}
+.credits a{display:inline-flex;align-items:center;gap:9px;color:var(--ink);text-decoration:none;font-size:15px;font-weight:600}
+.credits a:hover{color:var(--blue);text-decoration:underline}
+.credits img{border-radius:50%;background:var(--paper)}
 footer{gap:24px;border-top:1px solid var(--rule);padding-block:28px;flex-wrap:wrap;font-size:14px;color:var(--sub)}
 footer a{color:inherit}
 footer span{margin-right:auto}
@@ -67,6 +72,8 @@ footer span{margin-right:auto}
   .intro p{max-width:55ch}
 }
 @media(max-width:460px){
+  .credits{gap:12px 18px}
+  .credits h2{width:100%}
   .brand{font-size:22px;gap:7px}
   .brand img{width:31px;height:31px}
   nav{gap:16px}
@@ -120,6 +127,11 @@ footer span{margin-right:auto}
         </details>
       </div>
     </div>
+    <section class="wrap credits" aria-labelledby="contributors">
+      <h2 id="contributors">Contributors</h2>
+      <a href="https://github.com/soren-ox"><img src="https://avatars.githubusercontent.com/u/290888445?v=4&amp;s=80" width="32" height="32" alt="" loading="lazy">@soren-ox</a>
+      <a href="https://github.com/xwdeth-prog"><img src="https://avatars.githubusercontent.com/u/342833483?v=4&amp;s=80" width="32" height="32" alt="" loading="lazy">@xwdeth-prog</a>
+    </section>
     <footer class="wrap"><span>Cropo for Windows</span><a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9">Release notes</a><a href="https://github.com/soren-ox/Cropo/issues">Report an issue</a><a href="./Cropo-0.5.9-motion.mp4" download>Demo MP4</a></footer>
   </section>
 </main>
