@@ -9,6 +9,8 @@
 <p align="center">
   <strong>v0.5.9 preview</strong> · Windows 10 / 11 x64 · Portable ZIP · 71.6 MiB
   <br>
+  <a href="https://soren-ox.github.io/Cropo/">Download page</a>
+  &nbsp; · &nbsp;
   <a href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9/Cropo-0.5.9-source.zip"><strong>Download application source (ZIP)</strong></a>
   &nbsp; · &nbsp;
   <a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9">Release notes and SHA-256</a>
