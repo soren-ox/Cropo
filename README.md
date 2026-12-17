@@ -1,10 +1,17 @@
-# Cropo
-
-**Capture a region. Mark it up. Keep it in view.**
+<p align="center">
+  <img src="./cropo.png" width="104" height="104" alt="Cropo app icon">
+</p>
+<h1 align="center">Cropo</h1>
+<p align="center"><strong>Capture a region. Mark it up. Keep it in view.</strong></p>
+<p align="center">
+  <a href="./Cropo-0.5.9-motion.mp4"><strong>▶ Watch the 22-second demo</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/soren-ox/Cropo/raw/refs/heads/main/Cropo-0.5.9-motion.mp4">Download MP4 (4.8 MB)</a>
+</p>
 
 Cropo is a screenshot and screen recording tool for Windows 10 and 11. Pin a reference above your work, draw on it, or copy text from an image without leaving your desktop.
 
-### [▶ Watch the 22-second demo](./Cropo-0.5.9-motion.mp4)
+## Liquid Glass in motion
 
 **Liquid Glass · v0.5.9 preview** &nbsp; / &nbsp; 960 × 856 &nbsp; / &nbsp; 40 fps &nbsp; / &nbsp; Silent · Chinese interface
 
