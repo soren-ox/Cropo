@@ -269,6 +269,17 @@ Controller::Controller(QString path, QObject *p)
         settings_.setValue("enhancements/advancedCapture", enabled);
         settings_.sync();
     });
+    pinFrameAction_ = enhanced->addAction(QStringLiteral("置顶贴图描边与阴影"));
+    pinFrameAction_->setObjectName("pinFrame");
+    pinFrameAction_->setCheckable(true);
+    // Keep the existing preference when upgrading from the outline-only toggle.
+    pins_.setFrameEnabled(settings_.value("pins/outline", false).toBool());
+    pinFrameAction_->setChecked(pins_.frameEnabled());
+    connect(pinFrameAction_, &QAction::toggled, this, [this](bool enabled) {
+        pins_.setFrameEnabled(enabled);
+        settings_.setValue("pins/outline", enabled);
+        settings_.sync();
+    });
     enhanced->addSeparator();
     enhanced->addAction(QStringLiteral("增强功能与录屏说明…"), this, &Controller::showEnhancements);
     menu_.addSeparator();
@@ -899,18 +910,46 @@ void Controller::startSelectedRecording() {
         setStatus(QStringLiteral("正在录制选定范围，再按截图快捷键停止并保存。"));
     });
 }
-void Controller::recognizeSelection() {
+void Controller::recognizeSelection(bool translate) {
     if (state_ != Selecting || !session_ || session_->selection().isEmpty() || ocrWindow_) {
         return;
     }
-    session_->hide();
-    auto *window = new OcrWindow(session_->selectedImage());
+    auto *view = session_->activeView();
+    if (!view) {
+        return;
+    }
+    session_->inspecting(true);
+    auto *window = translate ? new OcrWindow(session_->document(), view)
+                             : new OcrWindow(session_->selectedImage(), view, true);
     ocrWindow_ = window;
-    connect(window, &QObject::destroyed, this, [this] {
-        if (state_ == Selecting && session_ && !quitting_) {
-            session_->show();
+    window->setWindowModality(Qt::ApplicationModal);
+    window->setWindowFlag(Qt::WindowStaysOnTopHint);
+    connect(window, &OcrWindow::scanning, session_, &SelectionSession::scanning);
+    connect(window, &OcrWindow::succeeded, session_, &SelectionSession::scanSucceeded);
+    connect(window, &QObject::destroyed, this, [this, owner = session_] {
+        if (state_ == Selecting && owner && owner == session_ && !quitting_) {
+            owner->inspecting(false);
         }
     });
+    // Keep the selected pixels visible, even on a monitor with a different scale.
+    const QRect screen = view->monitor().logical.adjusted(12, 12, -12, -12);
+    const QRect area = view->canvas()->geometry().translated(view->mapToGlobal(QPoint())).intersected(screen);
+    window->ensurePolished();
+    window->layout()->activate();
+    window->resize(window->size().boundedTo(screen.size()));
+    const int w = window->width(), h = window->height(), gap = 14;
+    QPoint pos(area.center().x() - w / 2, area.bottom() + gap);
+    if (pos.y() + h > screen.bottom()) {
+        if (area.top() - gap - h >= screen.top()) {
+            pos.setY(area.top() - gap - h);
+        } else {
+            const bool left = area.left() - screen.left() > screen.right() - area.right();
+            pos = {left ? area.left() - gap - w : area.right() + gap, area.center().y() - h / 2};
+        }
+    }
+    pos.setX(std::clamp(pos.x(), screen.left(), std::max(screen.left(), screen.right() - w + 1)));
+    pos.setY(std::clamp(pos.y(), screen.top(), std::max(screen.top(), screen.bottom() - h + 1)));
+    window->move(pos);
     window->show();
     window->raise();
     window->activateWindow();
@@ -972,6 +1011,7 @@ void Controller::showEnhancements() {
         line->addLayout(copy, 1);
         if (source) {
             auto *toggle = new LiquidSwitch(title);
+            toggle->setObjectName(source->objectName());
             toggle->setChecked(source->isChecked());
             toggle->setEnabled(source->isEnabled());
             QObject::connect(toggle, &QCheckBox::toggled, source, &QAction::setChecked);
@@ -993,8 +1033,10 @@ void Controller::showEnhancements() {
         QStringLiteral("将画面映射为标准色彩。当前显示器为 %1。")
             .arg(displays.isEmpty() ? QStringLiteral("未知") : displays.join(" / ")),
         "rectangle", hdrAction_);
-    row(QStringLiteral("本机文字识别"),
-        QStringLiteral("截图或编辑贴图时按 %1 提取文字。").arg(keys.hint("ocr")), "ocr");
+    row(pinFrameAction_->text(), QStringLiteral("在置顶贴图外侧显示细线和柔和阴影。"),
+        "pin", pinFrameAction_);
+    row(QStringLiteral("文字识别与翻译"),
+        QStringLiteral("按 %1 选择识别语言，点工具栏的翻译图标可原位替换英文。").arg(keys.hint("ocr")), "translate");
     row(QStringLiteral("选区录屏"),
         QStringLiteral("选区后按 %1 开始，按截图快捷键停止。MP4 每秒 30 帧，无音频，最长 4 小时。")
             .arg(keys.hint("confirm")),
@@ -1046,6 +1088,9 @@ void Controller::beginCapture(bool recording) {
     if (state_ != Idle || quitting_) {
         return;
     }
+    // Keep the actual click/hotkey position. The pointer may have crossed a
+    // monitor boundary by the time the desktop capture worker returns.
+    const QPoint origin = physicalCursor();
     recordingSelection_ = recording;
     if (HWND w = externalForeground()) {
         previousForeground_ = w;
@@ -1068,7 +1113,7 @@ void Controller::beginCapture(bool recording) {
     // Let window dismissal finish before the capture worker flushes DWM.
     QMetaObject::invokeMethod(
         this,
-        [this] {
+        [this, origin] {
             if (qEnvironmentVariableIsSet("FRAMECAP_TRACE")) {
                 qInfo() << "capture queued" << state_ << geometryGeneration_;
             }
@@ -1086,7 +1131,7 @@ void Controller::beginCapture(bool recording) {
             const int generation = geometryGeneration_;
             captureWatcher_.disconnect(this);
             connect(&captureWatcher_, &QFutureWatcher<CaptureFrame>::finished, this,
-                    [this, generation] {
+                    [this, generation, origin] {
                         if (qEnvironmentVariableIsSet("FRAMECAP_TRACE")) {
                             qInfo() << "capture finished" << state_ << generation
                                     << geometryGeneration_;
@@ -1120,8 +1165,13 @@ void Controller::beginCapture(bool recording) {
                         connect(session_, &SelectionSession::pinRequested, this,
                                 &Controller::pinSelection);
                         connect(session_, &SelectionSession::ocrRequested, this,
-                                &Controller::recognizeSelection);
+                                [this] { recognizeSelection(false); });
+                        connect(session_, &SelectionSession::translationRequested, this,
+                                [this] { recognizeSelection(true); });
                         session_->show();
+                        // Only the initial freeze plays the reveal. Returning
+                        // from a cancelled Save dialog must not replay it.
+                        if (session_ && !recordingSelection_) session_->reveal(origin);
                     });
             const bool advanced = settings_.value("enhancements/advancedCapture", false).toBool();
             captureWatcher_.setFuture(QtConcurrent::run([monitors, advanced] {

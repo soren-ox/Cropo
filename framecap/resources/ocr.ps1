@@ -16,9 +16,21 @@ try {
         $task.Wait()
         return $task.Result
     }
-    $languages=@([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object {@{tag=$_.LanguageTag;name=$_.NativeName}})
-    if($LanguageTag -eq 'auto') {$engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()}
-    else {$engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new($LanguageTag))}
+    $installed=@([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages)
+    $languages=@($installed | ForEach-Object {@{tag=$_.LanguageTag;name=$_.NativeName}})
+    if($LanguageTag -eq 'auto') {
+        $engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    } elseif($LanguageTag -in 'eng','jpn','kor') {
+        $prefix=@{eng='en';jpn='ja';kor='ko'}[$LanguageTag]
+        $selected=$installed | Where-Object {$_.LanguageTag.Split('-')[0] -eq $prefix} | Select-Object -First 1
+        if(!$selected -and $LanguageTag -eq 'eng') {
+            # Windows' Chinese recognizer also reads Latin text.
+            $selected=$installed | Where-Object {$_.LanguageTag -like 'zh*'} | Select-Object -First 1
+        }
+        if($selected) {$engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($selected)}
+    } else {
+        $engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new($LanguageTag))
+    }
     if($null -eq $engine) {throw 'No matching Windows OCR language is installed. Add a language under Windows Settings > Time & language.'}
     $file=Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync([IO.Path]::GetFullPath($ImagePath))) ([Windows.Storage.StorageFile])
     $stream=Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
@@ -28,8 +40,14 @@ try {
         try {
             if($bitmap.PixelWidth -gt [Windows.Media.Ocr.OcrEngine]::MaxImageDimension -or $bitmap.PixelHeight -gt [Windows.Media.Ocr.OcrEngine]::MaxImageDimension) {throw 'Image exceeds Windows OCR size limit.'}
             $result=Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-            $lines=@($result.Lines | ForEach-Object {$_.Text})
-            @{ok=$true;text=($lines -join "`n");language=$engine.RecognizerLanguage.LanguageTag;languages=$languages} | ConvertTo-Json -Depth 6 -Compress
+            $lines=@(foreach($line in $result.Lines) {
+                $words=@(foreach($word in $line.Words) {
+                    $r=$word.BoundingRect
+                    @{text=$word.Text;x=$r.X;y=$r.Y;w=$r.Width;h=$r.Height}
+                })
+                @{text=$line.Text;words=$words}
+            })
+            @{ok=$true;text=($lines.text -join "`n");lines=$lines;language=$engine.RecognizerLanguage.LanguageTag;languages=$languages} | ConvertTo-Json -Depth 6 -Compress
         } finally {$bitmap.Dispose()}
     } finally {$stream.Dispose()}
 } catch {

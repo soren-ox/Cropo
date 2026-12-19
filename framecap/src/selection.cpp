@@ -1,6 +1,9 @@
 #include "shortcuts.h"
 #include "selection.h"
+#include "ocr.h"
+#include "scanwave.h"
 #include <QApplication>
+#include <QElapsedTimer>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -14,6 +17,9 @@
 
 namespace {
 const QColor outsideSelection(6, 19, 41, 116);
+QFont hintFont() {
+    return QFont(QStringList{"Geist", "Microsoft YaHei UI"}, 10);
+}
 }
 
 SelectionSession::SelectionSession(CaptureFrame frame, QObject *parent)
@@ -45,7 +51,66 @@ void SelectionSession::show() {
         SetForegroundWindow(reinterpret_cast<HWND>(active_->winId()));
     }
 }
+void SelectionSession::reveal(QPoint physicalOrigin) {
+    const auto opt = Appearance::options();
+    if (recording_ || dragging_ || !selection_.isEmpty() || !frame_.valid() ||
+        opt.reducedMotion || opt.highContrast || opt.motion <= 0) {
+        return;
+    }
+    // A single wave travels in desktop pixels, including across monitors of
+    // different scales. The centre can lie outside all but the trigger screen.
+    dismissReveal();
+    double radius = 0, band = 0;
+    for (auto *view : overlays_) {
+        const auto &monitor = view->monitor();
+        if (!view->isVisible() || monitor.physical.isEmpty() || view->size().isEmpty()) continue;
+        // Choose the width on the trigger display, then hold it fixed in
+        // physical pixels. The crest travels radius + band on every display.
+        if (band == 0 || monitor.physical.contains(physicalOrigin)) {
+            const double shortSide = std::min(view->width(), view->height());
+            band = std::clamp(.37 * shortSide, 28., 360.) * monitor.physical.width() / view->width();
+        }
+        const QRectF bounds(monitor.physical);
+        const auto dx = std::max(std::abs(bounds.left() - physicalOrigin.x()),
+                                 std::abs(bounds.right() - physicalOrigin.x()));
+        const auto dy = std::max(std::abs(bounds.top() - physicalOrigin.y()),
+                                 std::abs(bounds.bottom() - physicalOrigin.y()));
+        radius = std::max(radius, std::hypot(dx, dy));
+    }
+    for (auto *view : overlays_) {
+        const auto &monitor = view->monitor();
+        if (!view->isVisible() || monitor.physical.isEmpty() || view->size().isEmpty()) continue;
+        const auto centre = physicalToLocal(physicalOrigin, monitor, view->size());
+        const double scale = double(view->width()) / monitor.physical.width();
+        view->prepareReveal();
+        // Share the frozen buffer on a single display. Never sample the
+        // overlay: its mask, magnifier and toolbars are not desktop pixels.
+        const QImage frozen = monitor.physical == frame_.physicalDesktop
+                                  ? frame_.pixels
+                                  : cropFrame(frame_, monitor.physical);
+        if (auto *wave = ScanWave::reveal(view, frozen, centre, radius * scale, band * scale)) {
+            reveals_.append(QPointer<ScanWave>(wave));
+        }
+    }
+    // Crop, prefilter and warm up all lenses before starting any display's
+    // timeline. All child paints are still queued on the GUI thread.
+    QElapsedTimer sharedClock;
+    sharedClock.start();
+    for (const auto &wave : reveals_) {
+        if (wave) wave->syncClock(sharedClock);
+    }
+}
+void SelectionSession::dismissReveal() {
+    for (const auto &wave : reveals_) {
+        if (wave) {
+            wave->hide();
+            wave->deleteLater();
+        }
+    }
+    reveals_.clear();
+}
 void SelectionSession::hide() {
+    dismissReveal();
     for (auto *view : overlays_) {
         view->hide();
     }
@@ -97,6 +162,7 @@ void SelectionSession::hover(QPoint point) {
     }
 }
 void SelectionSession::press(SelectionOverlay *view, QPoint p) {
+    dismissReveal();
     if (document_ && view->canvas()->selectionLocked()) {
         return;
     }
@@ -196,7 +262,35 @@ void SelectionSession::requestOcr() {
         emit ocrRequested();
     }
 }
+void SelectionSession::requestTranslation() {
+    if (!recording_ && !dragging_ && !selection_.isEmpty()) {
+        emit translationRequested();
+    }
+}
+void SelectionSession::inspecting(bool active) {
+    for (auto *view : overlays_) {
+        view->inspecting(active);
+    }
+    if (!active) {
+        refresh();
+        if (active_) {
+            active_->activateWindow();
+            active_->setFocus();
+        }
+    }
+}
+void SelectionSession::scanning(bool active) {
+    for (auto *view : overlays_) {
+        view->scanning(active);
+    }
+}
+void SelectionSession::scanSucceeded() {
+    for (auto *view : overlays_) {
+        view->scanSucceeded();
+    }
+}
 void SelectionSession::key(QKeyEvent *e) {
+    dismissReveal();
     if (Shortcuts::instance().matches("next", e) && selection_.isEmpty() && !dragging_ &&
         !candidates_.isEmpty()) {
         candidateIndex_ = (candidateIndex_ + 1) % candidates_.size();
@@ -302,6 +396,7 @@ SelectionOverlay::SelectionOverlay(SelectionSession *session, MonitorInfo monito
     connect(canvas_, &AnnotationCanvas::outputRequested, session, &SelectionSession::requestOutput);
     connect(canvas_, &AnnotationCanvas::pinRequested, session, &SelectionSession::requestPin);
     connect(canvas_, &AnnotationCanvas::ocrRequested, session, &SelectionSession::requestOcr);
+    connect(canvas_, &AnnotationCanvas::translateRequested, session, &SelectionSession::requestTranslation);
     connect(canvas_, &AnnotationCanvas::doneRequested, session, &SelectionSession::cancelled);
     connect(canvas_, &AnnotationCanvas::toolChanged, this, [this] {
         canvas_->setAttribute(Qt::WA_TransparentForMouseEvents, !canvas_->selectionLocked());
@@ -309,6 +404,71 @@ SelectionOverlay::SelectionOverlay(SelectionSession *session, MonitorInfo monito
     });
     bar_->hide();
     cursor_ = physicalCursor();
+}
+void SelectionOverlay::inspecting(bool active) {
+    if (active) {
+        bar_->hide();
+    } else {
+        scanning(false);
+    }
+    update();
+}
+void SelectionOverlay::scanning(bool active) {
+    if (active && !light_ && canvas_->geometry().intersects(rect())) {
+        light_ = new ScanLight(canvas_);
+    }
+    if (light_) {
+        light_->setRunning(active && canvas_->geometry().intersects(rect()));
+    }
+}
+void SelectionOverlay::scanSucceeded() {
+    if (light_ && canvas_->geometry().intersects(rect())) light_->complete();
+}
+QString SelectionOverlay::hintText() const {
+    const auto &keys = Shortcuts::instance();
+    if (session_->recordingMode()) {
+        return QStringLiteral("拖动选区  ·  %1 开始录制  ·  %2 取消")
+            .arg(keys.hint("confirm"), keys.hint("cancel"));
+    }
+    if (!session_->automaticSelection()) {
+        return QStringLiteral("拖动选择截图范围    ·    %1 取消").arg(keys.hint("cancel"));
+    }
+    return QStringLiteral("拖动选区 · 单击自动选区 · %1 切换 · Shift 手动 · %2 取消")
+        .arg(keys.hint("next"), keys.hint("cancel"));
+}
+QRect SelectionOverlay::hintRect(const QString &text) const {
+    const int w = QFontMetrics(hintFont(), this).horizontalAdvance(text) + 36;
+    return {(width() - w) / 2, 28, w, 42};
+}
+QImage SelectionOverlay::refracted(LensPatch &cache, QRect box, double radius) const {
+    const auto opts = Appearance::options();
+    if (opts.reducedTransparency || opts.highContrast || opts.transparency <= 0) return {};
+    const auto &frame = session_->frame();
+    const auto top = localToPhysical(box.topLeft(), monitor_, size());
+    const auto end = localToPhysical(box.bottomRight(), monitor_, size());
+    const auto area = QRect(top, end)
+                          .translated(-frame.physicalDesktop.topLeft())
+                          .intersected(frame.pixels.rect());
+    if (area.isEmpty()) return {};
+    // Each overlay belongs to one immutable CaptureFrame. The clear lens uses
+    // only that frame's pixels and geometry. Text, colour and zoom stay live.
+    if (cache.source != area || cache.logicalSize != box.size() || cache.radius != radius ||
+        cache.image.isNull()) {
+        const auto patch = frame.pixels.copy(area);
+        cache = {area, box.size(), radius,
+                 Appearance::refractBackdrop(patch, patch.rect(), box.size(), radius,
+                                             Appearance::Glass::Clear)};
+    }
+    return cache.image;
+}
+void SelectionOverlay::prepareReveal() {
+    if (active_) {
+        const auto box = hintRect(hintText());
+        refracted(hintLens_, box, box.height() / 2.0);
+    }
+    if (monitor_.physical.contains(cursor_)) {
+        refracted(loupeLens_, loupeRect(), Appearance::radius);
+    }
 }
 QRect SelectionOverlay::loupeRect() const {
     const auto local = physicalToLocal(cursor_, monitor_, size()).toPoint();
@@ -444,46 +604,26 @@ void SelectionOverlay::paintEvent(QPaintEvent *) {
             p.drawEllipse(QRectF(point.x() - 3.5, point.y() - 3.5, 7, 7));
         }
     }
-    auto glass = [&](QRect box, double radius) {
-        const auto opts = Appearance::options();
-        if (!opts.reducedTransparency && !opts.highContrast) {
-            const auto top = localToPhysical(box.topLeft(), monitor_, size());
-            const auto end = localToPhysical(box.bottomRight(), monitor_, size());
-            const auto area = QRect(top, end)
-                                  .translated(-frame.physicalDesktop.topLeft())
-                                  .intersected(frame.pixels.rect());
-            if (!area.isEmpty()) {
-                auto patch = frame.pixels.copy(area);
-                auto refracted = Appearance::refractBackdrop(patch, patch.rect(), box.size(),
-                                                             radius, Appearance::Glass::Clear);
-                p.save();
-                QPainterPath mask;
-                mask.addRoundedRect(box, radius, radius);
-                p.setRenderHints(QPainter::SmoothPixmapTransform | QPainter::Antialiasing);
-                p.setClipPath(mask, Qt::IntersectClip);
-                p.drawImage(box, refracted);
-                p.fillRect(box, QColor(255, 255, 255, 208));
-                p.restore();
-            }
+    auto glass = [&](LensPatch &cache, QRect box, double radius) {
+        const auto image = refracted(cache, box, radius);
+        if (!image.isNull()) {
+            p.save();
+            QPainterPath mask;
+            mask.addRoundedRect(box, radius, radius);
+            p.setRenderHints(QPainter::SmoothPixmapTransform | QPainter::Antialiasing);
+            p.setClipPath(mask, Qt::IntersectClip);
+            p.drawImage(box, image);
+            p.fillRect(box, QColor(255, 255, 255, 208));
+            p.restore();
         }
         Appearance::drawGlass(p, QRectF(box).adjusted(.75, .75, -.75, -.75), radius,
                               Appearance::Glass::Clear);
     };
     if (active_ && selection.isEmpty()) {
-        const QString text =
-            session_->recordingMode() ? QStringLiteral("拖动选区  ·  %1 开始录制  ·  %2 取消")
-                                            .arg(Shortcuts::instance().hint("confirm"),
-                                                 Shortcuts::instance().hint("cancel"))
-            : !session_->automaticSelection()
-                ? QStringLiteral("拖动选择截图范围    ·    %1 取消")
-                      .arg(Shortcuts::instance().hint("cancel"))
-                : QStringLiteral("拖动选区 · 单击自动选区 · %1 切换 · Shift 手动 · %2 取消")
-                      .arg(Shortcuts::instance().hint("next"),
-                           Shortcuts::instance().hint("cancel"));
-        p.setFont(QFont(QStringList{"Geist", "Microsoft YaHei UI"}, 10));
-        const int w = p.fontMetrics().horizontalAdvance(text) + 36;
-        const QRect box((width() - w) / 2, 28, w, 42);
-        glass(box, box.height() / 2.0);
+        const auto text = hintText();
+        const auto box = hintRect(text);
+        p.setFont(hintFont());
+        glass(hintLens_, box, box.height() / 2.0);
         p.setPen(QColor(Appearance::Design::ink));
         p.drawText(box, Qt::AlignCenter, text);
     }
@@ -491,7 +631,7 @@ void SelectionOverlay::paintEvent(QPaintEvent *) {
         const auto box = loupeRect();
         const auto point = cursor_ - frame.physicalDesktop.topLeft();
         p.setRenderHint(QPainter::Antialiasing);
-        glass(box, Appearance::radius);
+        glass(loupeLens_, box, Appearance::radius);
         const QRectF pixels(box.x() + Appearance::inset, box.y() + Appearance::inset, 156, 120);
         QPainterPath clip;
         clip.addRoundedRect(pixels, Appearance::controlRadius, Appearance::controlRadius);

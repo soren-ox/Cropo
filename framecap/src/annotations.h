@@ -15,11 +15,16 @@ struct Annotation {
     QColor color = QColor(Appearance::Design::annotationRed);
     double width = 3, fontSize = 28;
     QString text;
+    // Fixed in original image pixels even when the translated caption moves.
+    QVector<QRect> replacedWords;
     bool operator==(const Annotation &) const = default;
 };
 QPainterPath annotationInk(const Annotation &mark);
 QRectF annotationBounds(const Annotation &mark);
 Annotation translated(Annotation mark, QPointF delta);
+QColor replacementInk(const QImage &source, const QVector<QRect> &words);
+QImage replacementBase(const QImage &source, const QList<Annotation> &marks);
+bool validReplacementAreas(const QList<Annotation> &marks, QSize sourceSize);
 
 // All geometry is in original physical image pixels; UI scale never enters export.
 class AnnotationDocument : public QObject {
@@ -42,7 +47,9 @@ class AnnotationDocument : public QObject {
     double radius() const;
     QPainterPath canvasPath() const;
     const QImage &render() const;
+    const QImage &renderWithoutInk(int omitted) const;
     void add(Annotation mark);
+    bool addTranslations(QList<Annotation> marks);
     void replace(int index, Annotation mark);
     void remove(int index);
     void setRounded(bool enabled);
@@ -52,6 +59,7 @@ class AnnotationDocument : public QObject {
 
   private:
     friend class MarkCommand;
+    friend class TranslationCommand;
     friend class CornerCommand;
     void invalidate();
     QImage source_;
@@ -59,5 +67,6 @@ class AnnotationDocument : public QObject {
     QUndoStack history_;
     bool rounded_ = false;
     mutable QImage cache_;
+    mutable int omitted_ = -1;
 };
 using DocumentPtr = std::shared_ptr<AnnotationDocument>;

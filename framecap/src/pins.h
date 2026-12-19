@@ -40,6 +40,7 @@ class PinWindow : public QObject {
     }
     bool setZoom(double zoom, QPoint physicalAnchor, QString *error);
     void setTopmost(bool enabled);
+    void setFrameEnabled(bool enabled);
     void setInputTransparent(bool enabled);
     void recover();
     void close();
@@ -51,6 +52,11 @@ class PinWindow : public QObject {
     static LRESULT CALLBACK windowProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT message(UINT, WPARAM, LPARAM);
     bool render(const QImage &pixels, QPoint position, QString *error);
+    class Frame;
+    void syncFrame();
+    std::unique_ptr<Frame> frame_;
+    bool syncingFrame_ = false;
+    bool frameEnabled_ = false;
     void contextMenu(QPoint physicalPosition);
     void movePhysical(QPoint position);
     void updateTitle();
@@ -81,6 +87,10 @@ class PinManager : public QObject {
     const QList<PinWindow *> &windows() const {
         return pins_;
     }
+    bool frameEnabled() const {
+        return frameEnabled_;
+    }
+    void setFrameEnabled(bool enabled);
     void recoverAll();
     void closeAll();
   signals:
@@ -90,4 +100,5 @@ class PinManager : public QObject {
 
   private:
     QList<PinWindow *> pins_;
+    bool frameEnabled_ = false;
 };

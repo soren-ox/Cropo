@@ -32,7 +32,7 @@ class Controller : public QObject {
     void buildPanel();
     void beginCapture(bool recording);
     void startSelectedRecording();
-    void recognizeSelection();
+    void recognizeSelection(bool translate);
     void showEnhancements();
     void showShortcuts();
     void setStatus(QString message, bool error = false);
@@ -65,6 +65,7 @@ class Controller : public QObject {
     QLabel *status_ = nullptr;
     QAction *captureAction_ = nullptr;
     QAction *recordAction_ = nullptr, *automaticAction_ = nullptr, *hdrAction_ = nullptr;
+    QAction *pinFrameAction_ = nullptr;
     QAction *recoverAction_ = nullptr, *closePinsAction_ = nullptr;
     QPointer<SelectionSession> session_;
     std::unique_ptr<QFileDialog> saveDialog_;

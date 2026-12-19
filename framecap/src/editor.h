@@ -37,7 +37,13 @@ class AnnotationCanvas : public QWidget {
     void commitText();
     QRectF imageRect() const;
     void setImageViewport(QRectF viewport) {
+        if (viewport == viewport_) {
+            return;
+        }
         viewport_ = viewport;
+        if (!text_->isHidden()) {
+            layoutText();
+        }
         update();
     }
     QPointF toImage(QPointF point) const;
@@ -48,10 +54,12 @@ class AnnotationCanvas : public QWidget {
     void pinRequested();
     void doneRequested();
     void ocrRequested();
+    void translateRequested();
 
   protected:
     bool event(QEvent *) override;
     void paintEvent(QPaintEvent *) override;
+    void resizeEvent(QResizeEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
@@ -61,6 +69,7 @@ class AnnotationCanvas : public QWidget {
 
   private:
     void beginText(QPointF at, int index = -1);
+    void layoutText();
     void cancelText();
     Annotation fitted(Annotation mark) const;
     void styleSelection();
@@ -70,7 +79,8 @@ class AnnotationCanvas : public QWidget {
     double width_ = 3, fontSize_ = 28;
     int selected_ = -1, textIndex_ = -1;
     bool dragging_ = false, moving_ = false;
-    bool preediting_ = false, committing_ = false;
+    QString preedit_;
+    bool committing_ = false;
     Annotation draft_, before_;
     QPointF start_;
     QRectF viewport_;

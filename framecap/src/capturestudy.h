@@ -1,6 +1,7 @@
 #pragma once
 #include "appearance.h"
 #include <QQuaternion>
+#include <QTransform>
 
 // The viewfinder only samples the launcher's already processed card.
 class CaptureStudy final : public QWidget {
@@ -23,7 +24,17 @@ class CaptureStudy final : public QWidget {
 
   private:
     void aim(QPointF point, bool inside);
+    bool hitsLogo(QPointF point) const;
+    void paintLogo(QPainter &, const QQuaternion &, double lift);
     QRectF finder() const;
+    QImage hat_, orbit_;
+    QTransform hatPose_;
+    QQuaternion cachedRotation_;
+    double cachedLift_ = 0;
+    QTimer snowfall_;
+    QElapsedTimer snowStep_;
+    double winterTime_ = 0;
+    double cachedYaw_ = 0, cachedWinterTime_ = -1;
     QImage dock_;
     qint64 sourceKey_=0;
     bool pressed_ = false, about_ = false, dragging_=false;

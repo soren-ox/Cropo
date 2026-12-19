@@ -287,6 +287,25 @@ int main(int argc, char **argv) {
     };
     QWidget *home = find("alpinePanel");
     snap(home, "Home", 1350);
+    if (argc > 2 && QString::fromLocal8Bit(argv[2]) == "options") {
+        auto *prefs = home->findChild<QToolButton *>("capturePreferences");
+        auto *tray = find("trayMenu");
+        if (!prefs || !tray) return 90;
+        prefs->click();
+        auto *w = find("preferences");
+        if (!w) return 91;
+        snap(w, "Options");
+        auto *frameToggle = w->findChild<QCheckBox *>("pinFrame");
+        auto *action = tray->findChild<QAction *>("pinFrame");
+        if (!frameToggle || !action || frameToggle->isChecked() || action->isChecked()) return 92;
+        frameToggle->click();
+        if (!action->isChecked()) return 93;
+        snap(w, "FrameOn");
+        action->trigger();
+        if (frameToggle->isChecked()) return 94;
+        w->close();
+        return 0;
+    }
     if (home->property("liquidEdge").value<QImage>().isNull()) {
         return 67;
     }
@@ -481,9 +500,14 @@ int main(int argc, char **argv) {
             snap(w, "Options");
             auto *motion = w->findChild<QSlider *>("glass/motion");
             auto *trans = w->findChild<QSlider *>("glass/transparency");
-            if (!motion || !trans || w->findChildren<QCheckBox *>().size() != 2) {
+            auto *frameToggle = w->findChild<QCheckBox *>("pinFrame");
+            if (!motion || !trans || !frameToggle || frameToggle->isChecked() ||
+                w->findChildren<QCheckBox *>().size() != 3) {
                 return 12;
             }
+            frameToggle->click();
+            if (!frameToggle->isChecked()) return 12;
+            frameToggle->click();
             QTest::mousePress(motion, Qt::LeftButton, Qt::NoModifier, {184, 44});
             snap(w, "SliderDown", 235);
             QTest::mouseRelease(motion, Qt::LeftButton, Qt::NoModifier, {184, 44});

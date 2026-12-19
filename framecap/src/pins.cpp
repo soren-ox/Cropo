@@ -8,10 +8,12 @@
 #include <QImageReader>
 #include <QMimeData>
 #include <QPointer>
+#include <QScopedValueRollback>
 #include <QMenu>
 #include <QLabel>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <windowsx.h>
@@ -20,6 +22,7 @@ namespace {
 constexpr qint64 maxSourceBytes = 128LL * 1024 * 1024;
 constexpr qint64 maxSurfaceBytes = 64LL * 1024 * 1024;
 constexpr wchar_t pinClass[] = L"Framecap.PhysicalPin.02";
+constexpr wchar_t edgeClass[] = L"Framecap.PinEdge.01";
 QRect workArea(QPoint point) {
     MONITORINFO info{};
     info.cbSize = sizeof(info);
@@ -40,7 +43,220 @@ QPoint mouseMessagePosition() {
     const DWORD position = GetMessagePos();
     return {GET_X_LPARAM(position), GET_Y_LPARAM(position)};
 }
+bool uploadLayer(HWND target, const QImage &pixels, QPoint position, BYTE alpha,
+                 QString *error = nullptr) {
+    // Only upload local pixels. No desktop DC or screen copy is required.
+    HDC memory = CreateCompatibleDC(nullptr);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = pixels.width();
+    info.bmiHeader.biHeight = -pixels.height();
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HBITMAP bitmap =
+        memory ? CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    HGDIOBJ previous = bitmap ? SelectObject(memory, bitmap) : nullptr;
+    const bool selected = previous && previous != HGDI_ERROR;
+    bool ok = false;
+    if (selected) {
+        for (int y = 0; y < pixels.height(); ++y) {
+            std::memcpy(static_cast<uchar *>(bits) + qint64(y) * pixels.width() * 4,
+                        pixels.constScanLine(y), pixels.width() * 4);
+        }
+        POINT destination{position.x(), position.y()}, origin{};
+        SIZE size{pixels.width(), pixels.height()};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
+        ok = UpdateLayeredWindow(target, nullptr, &destination, &size, memory, &origin, 0, &blend,
+                                 ULW_ALPHA);
+    }
+    const DWORD failure = GetLastError();
+    if (selected) {
+        SelectObject(memory, previous);
+    }
+    if (bitmap) {
+        DeleteObject(bitmap);
+    }
+    if (memory) {
+        DeleteDC(memory);
+    }
+    if (!ok && error) {
+        *error = QStringLiteral("无法显示贴图：%1").arg(windowsError(failure));
+    }
+    return ok;
+}
+
+LRESULT CALLBACK edgeProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_DPICHANGED:
+        // A strip may cross a monitor boundary before the photo. Only the
+        // photo's DPI controls all four strips, never their individual DPIs.
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+}
+
+// The silhouette is rectangular, so the two Gaussian shadows factor into
+// horizontal and vertical coverage. No blur of the screenshot is involved.
+struct EdgeSample {
+    double contact, ambient, stroke;
+};
+QList<EdgeSample> edgeSamples(int length, int pad, double scale, bool vertical) {
+    QList<EdgeSample> result(length + 2 * pad);
+    for (int i = 0; i < result.size(); ++i) {
+        const double x = i - pad + .5;
+        const auto coverage = [&](double sigma, double drop) {
+            const double pos = x - (vertical ? drop * scale : 0.);
+            const double width = std::sqrt(2.) * sigma * scale;
+            return .5 * (std::erf(pos / width) - std::erf((pos - length) / width));
+        };
+        const double outside = std::max(-x, x - length);
+        result[i] = {coverage(2., 1.), coverage(7., 4.),
+                     std::clamp(scale + .5 - outside, 0., 1.)};
+    }
+    return result;
+}
 } // namespace
+
+// Four non-overlapping click-through strips leave even transparent source
+// pixels untouched. Their memory scales with perimeter, including at 8x zoom.
+class PinWindow::Frame {
+  public:
+    explicit Frame(HWND owner) : owner_(owner) {}
+    ~Frame() {
+        for (auto edge : edges_) {
+            if (edge && GetWindow(edge, GW_OWNER) == owner_) {
+                DestroyWindow(edge);
+            }
+        }
+    }
+    bool sync(QRect face, UINT dpi, BYTE alpha) {
+        const bool redraw = face.size() != bounds_.size() || dpi != dpi_ || alpha != alpha_;
+        if (!redraw && bounds_ == face) {
+            return true;
+        }
+        const double scale = std::clamp(dpi / 96., 1., 4.);
+        const int pad = qCeil(26 * scale);
+        const int w = face.width(), h = face.height();
+        // Extend the shorter sides over the corners so even a 16K-wide or
+        // 16K-tall image requires no layered window longer than 16K.
+        const int dx = w <= h ? pad : 0, dy = pad - dx;
+        const std::array<QRect, 4> strips{
+            QRect(-dx, -pad, w + 2 * dx, pad), QRect(-dx, h, w + 2 * dx, pad),
+            QRect(-pad, -dy, pad, h + 2 * dy), QRect(w, -dy, pad, h + 2 * dy)};
+        if (redraw) {
+            if (!edges_[0]) {
+                WNDCLASSW wc{};
+                wc.lpfnWndProc = edgeProc;
+                wc.hInstance = GetModuleHandleW(nullptr);
+                wc.lpszClassName = edgeClass;
+                if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+                    return false;
+                }
+            }
+            const auto xs = edgeSamples(w, pad, scale, false);
+            const auto ys = edgeSamples(h, pad, scale, true);
+            for (size_t i = 0; i < strips.size(); ++i) {
+                HWND &edge = edges_[i];
+                if (!edge) {
+                    edge = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+                                               WS_EX_TOOLWINDOW,
+                                           edgeClass, L"", WS_POPUP, 0, 0, 0, 0, owner_, nullptr,
+                                           GetModuleHandleW(nullptr), nullptr);
+                    if (!edge) {
+                        return false;
+                    }
+                    disableWindowTransitions(edge);
+                }
+                const QRect r = strips[i];
+                QImage pixels(r.size(), QImage::Format_ARGB32_Premultiplied);
+                if (pixels.isNull()) {
+                    return false;
+                }
+                for (int y = 0; y < r.height(); ++y) {
+                    auto *row = reinterpret_cast<QRgb *>(pixels.scanLine(y));
+                    const auto &sy = ys[pad + r.y() + y];
+                    for (int x = 0; x < r.width(); ++x) {
+                        const auto &sx = xs[pad + r.x() + x];
+                        const double line = .66 * sx.stroke * sy.stroke;
+                        const double shade = (1. - line) * (.15 * sx.contact * sy.contact +
+                                                             .21 * sx.ambient * sy.ambient);
+                        // A cool slate hairline stays legible over light and dark desktops.
+                        row[x] = qRgba(qRound(87 * line + 13 * shade),
+                                       qRound(111 * line + 22 * shade),
+                                       qRound(138 * line + 38 * shade),
+                                       qRound(255 * (line + shade)));
+                    }
+                }
+                if (!uploadLayer(edge, pixels, face.topLeft() + r.topLeft(), alpha)) {
+                    return false;
+                }
+            }
+        }
+        // Dragging just moves the cached native surfaces in a single batch.
+        auto batch = BeginDeferWindowPos(int(edges_.size()));
+        for (size_t i = 0; batch && i < edges_.size(); ++i) {
+            const auto position = face.topLeft() + strips[i].topLeft();
+            batch = DeferWindowPos(batch, edges_[i], nullptr, position.x(), position.y(), 0, 0,
+                                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE |
+                                       SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        }
+        if (!batch || !EndDeferWindowPos(batch)) {
+            return false;
+        }
+        bounds_ = face;
+        dpi_ = dpi;
+        alpha_ = alpha;
+        return true;
+    }
+
+  private:
+    HWND owner_;
+    std::array<HWND, 4> edges_{};
+    QRect bounds_;
+    UINT dpi_ = 0;
+    BYTE alpha_ = 0;
+};
+
+void PinWindow::setFrameEnabled(bool enabled) {
+    if (frameEnabled_ == enabled) {
+        return;
+    }
+    frameEnabled_ = enabled;
+    syncFrame();
+}
+
+void PinWindow::syncFrame() {
+    if (syncingFrame_) {
+        return;
+    }
+    const QScopedValueRollback<bool> guard(syncingFrame_, true);
+    // The border and the shadow share four native strips. Release them together
+    // so a disabled pin creates no extra windows, even after moving or resizing.
+    if (!frameEnabled_ || !window_ || !topmost_ || closing_ || editor_ || !IsWindowVisible(window_) ||
+        IsIconic(window_) || !(GetWindowLongPtrW(window_, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        frame_.reset();
+        return;
+    }
+    const auto bounds = physicalGeometry();
+    if (bounds.isEmpty()) {
+        frame_.reset();
+        return;
+    }
+    if (!frame_) {
+        frame_ = std::make_unique<Frame>(window_);
+    }
+    if (!frame_->sync(bounds, GetDpiForWindow(window_), BYTE(qRound(opacity_ * 255)))) {
+        // An optional effect must never prevent a pin from opening.
+        frame_.reset();
+    }
+}
 
 QImage clipboardPinImage(QString *error) {
     const auto *mime = QApplication::clipboard()->mimeData();
@@ -106,6 +322,8 @@ PinWindow::PinWindow(DocumentPtr document, QObject *parent)
     });
 }
 PinWindow::~PinWindow() {
+    closing_ = true;
+    frame_.reset();
     delete opacityHint_;
     if (editor_) {
         editor_->disconnect(this);
@@ -195,52 +413,15 @@ bool PinWindow::open(QPoint position, QString *error) {
         return false;
     }
     ShowWindow(window_, SW_SHOWNOACTIVATE);
+    syncFrame();
     return true;
 }
 bool PinWindow::render(const QImage &pixels, QPoint position, QString *error) {
-    HDC desktop = GetDC(nullptr);
-    HDC memory = desktop ? CreateCompatibleDC(desktop) : nullptr;
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = pixels.width();
-    info.bmiHeader.biHeight = -pixels.height();
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void *bits = nullptr;
-    HBITMAP bitmap =
-        memory ? CreateDIBSection(desktop, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
-    HGDIOBJ previous = bitmap ? SelectObject(memory, bitmap) : nullptr;
-    const bool selected = previous && previous != HGDI_ERROR;
-    bool ok = false;
-    if (selected) {
-        for (int y = 0; y < pixels.height(); ++y) {
-            std::memcpy(static_cast<uchar *>(bits) + qint64(y) * pixels.width() * 4,
-                        pixels.constScanLine(y), pixels.width() * 4);
-        }
-        POINT destination{position.x(), position.y()}, origin{};
-        SIZE size{pixels.width(), pixels.height()};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, BYTE(qRound(opacity_ * 255)), AC_SRC_ALPHA};
-        ok = UpdateLayeredWindow(window_, desktop, &destination, &size, memory, &origin, 0, &blend,
-                                 ULW_ALPHA);
+    if (!uploadLayer(window_, pixels, position, BYTE(qRound(opacity_ * 255)), error)) {
+        return false;
     }
-    const DWORD failure = GetLastError();
-    if (selected) {
-        SelectObject(memory, previous);
-    }
-    if (bitmap) {
-        DeleteObject(bitmap);
-    }
-    if (memory) {
-        DeleteDC(memory);
-    }
-    if (desktop) {
-        ReleaseDC(nullptr, desktop);
-    }
-    if (!ok) {
-        *error = QStringLiteral("无法显示贴图：%1").arg(windowsError(failure));
-    }
-    return ok;
+    syncFrame();
+    return true;
 }
 bool PinWindow::setZoom(double zoom, QPoint anchor, QString *error) {
     if (!std::isfinite(zoom)) {
@@ -402,6 +583,7 @@ void PinWindow::setTopmost(bool enabled) {
         return;
     }
     topmost_ = enabled;
+    syncFrame();
     emit changed();
 }
 void PinWindow::setInputTransparent(bool enabled) {
@@ -562,6 +744,13 @@ LRESULT CALLBACK PinWindow::windowProc(HWND window, UINT msg, WPARAM w, LPARAM l
 }
 LRESULT PinWindow::message(UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
+    case WM_WINDOWPOSCHANGED:
+        // Also follows programmatic moves and the editor's hide/show cycle.
+        syncFrame();
+        break;
+    case WM_DESTROY:
+        frame_.reset();
+        break;
     case WM_LBUTTONDOWN:
         if (opacityHint_) {
             opacityHint_->hide();
@@ -591,8 +780,9 @@ LRESULT PinWindow::message(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_DPICHANGED:
         // Product rule: one source pixel at 100% is one desktop physical pixel,
-        // on every monitor. Windows' suggested DIP-scaled size is not adopted.
-        movePhysical(physicalGeometry().topLeft());
+        // on every monitor. Never reapply the previous size midway through a
+        // cross-monitor UpdateLayeredWindow resize.
+        syncFrame();
         return 0;
     case WM_CONTEXTMENU:
         dragging_ = false;
@@ -784,6 +974,7 @@ PinWindow *PinManager::addDocument(DocumentPtr document, QPoint position, QStrin
         return nullptr;
     }
     auto *pin = new PinWindow(std::move(document), this);
+    pin->setFrameEnabled(frameEnabled_);
     const QRect area = workArea(position);
     double zoom = 1.0;
     if (fit && !area.isEmpty()) {
@@ -810,6 +1001,12 @@ PinWindow *PinManager::addDocument(DocumentPtr document, QPoint position, QStrin
     emit added(pin);
     emit changed();
     return pin;
+}
+void PinManager::setFrameEnabled(bool enabled) {
+    frameEnabled_ = enabled;
+    for (auto *pin : pins_) {
+        pin->setFrameEnabled(enabled);
+    }
 }
 void PinManager::recoverAll() {
     for (auto *pin : pins_) {

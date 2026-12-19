@@ -21,6 +21,17 @@ FFmpeg 为独立进程，通过 stdin/stdout 与 Cropo 通讯，未链接到应�
 
 FFmpeg 对应源码：[303510f9d1](https://github.com/FFmpeg/FFmpeg/tree/303510f9d1)。构建脚本及依赖版本由 [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) 提供。Windows OCR 与 H.264 Media Foundation 编码器使用本机系统组件，未随包分发 Windows 组件。
 
+## 本地识别与英译中
+
+语言运行时位于 `tools/translate/`。构建脚本 [prepare_language.py](tools/prepare_language.py) 记录了下载地址、版本和 SHA-256。Cropo 将识别出的英文行通过标准输入交给本地进程，使用 CPU 推理，随后在 Qt 中定位并绘制译文。
+
+- **英译中模型**　使用 [Argos Translate 的 English → Chinese 1.9 模型包](https://argos-net.com/v1/translate-en_zh-1_9.argosmodel) 中的分词器和翻译模型。原始 OPUS 模型采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。Cropo 提取推理所需文件，未修改模型权重。原始说明与元数据保留在 `en_zh/README.md` 和 `en_zh/metadata.json`。引用 Jörg Tiedemann and Santhosh Thottingal (2020), [“OPUS-MT — Building open translation services for the World”](https://aclanthology.org/2020.eamt-1.61/), Proceedings of the 22nd Annual Conference of the European Association for Machine Translation, Lisbon, Portugal.
+- **Tesseract 识别数据**　[官方 tessdata_fast 4.1.0](https://github.com/tesseract-ocr/tessdata_fast/tree/4.1.0) 的英文、日文和韩文模型分别保留为 `tessdata/eng.traineddata`、`tessdata/jpn.traineddata` 和 `tessdata/kor.traineddata`，采用 Apache License 2.0。Tesseract 可执行程序为可选的本机依赖。
+- **[Python 3.12.10](https://www.python.org/downloads/release/python-31210/)**　Windows x64 嵌入式发行版，PSF 及相关许可见 `tools/translate/LICENSE.txt`。
+- **[SentencePiece 0.2.1](https://github.com/google/sentencepiece/tree/v0.2.1)**　分词器，采用 Apache License 2.0。许可全文见 [licenses/qtbase/Apache-2.0.txt](licenses/qtbase/Apache-2.0.txt)。
+- **[CTranslate2 4.6.0](https://github.com/OpenNMT/CTranslate2/blob/v4.6.0/LICENSE)**　翻译推理引擎，采用 MIT 许可。Copyright (c) 2018- SYSTRAN. Copyright (c) 2019- The OpenNMT Authors. 许可全文见 [licenses/qtbase/MIT.txt](licenses/qtbase/MIT.txt)。
+- **NumPy 2.2.6、PyYAML 6.0.3、setuptools 78.1.1**　保留各自发行包中的 `*.dist-info/` 元数据和许可。NumPy 及随附组件的声明见 `numpy-2.2.6.dist-info/LICENSE.txt`，PyYAML 和 setuptools 的 MIT 许可见其各自的 `*.dist-info/licenses/LICENSE`。
+
 ## Geist
 
 界面内嵌 [Geist](https://github.com/vercel/geist-font) 字体，使用 SIL Open Font License 1.1，许可全文见 [licenses/geist/OFL.txt](licenses/geist/OFL.txt)。

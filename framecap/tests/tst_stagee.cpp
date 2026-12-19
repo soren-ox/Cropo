@@ -75,6 +75,34 @@ class StageETests : public QObject {
             QVERIFY(action->text() != QStringLiteral("外观与辅助功能"));
         }
     }
+    void pinFramePreferencePersists() {
+        const QTemporaryDir temporary;
+        QVERIFY(temporary.isValid());
+        const auto path = temporary.filePath("settings.ini");
+        QSettings(path, QSettings::IniFormat).setValue("hotkey", "Ctrl+Alt+Shift+F11");
+        const auto restore = qScopeGuard([] { Appearance::setOptions({}); });
+        for (const bool expected : {false, true, false}) {
+            Controller controller(path);
+            auto *pins = controller.findChild<PinManager *>();
+            QVERIFY(pins);
+            QCOMPARE(pins->frameEnabled(), expected);
+            QAction *frameAction = nullptr;
+            for (auto *widget : QApplication::topLevelWidgets()) {
+                if (widget->objectName() == "trayMenu") {
+                    frameAction = widget->findChild<QAction *>("pinFrame");
+                    break;
+                }
+            }
+            QVERIFY(frameAction && frameAction->isCheckable());
+            QCOMPARE(frameAction->text(), QStringLiteral("置顶贴图描边与阴影"));
+            QCOMPARE(frameAction->isChecked(), expected);
+            frameAction->trigger();
+            QCOMPARE(pins->frameEnabled(), !expected);
+            const QSettings settings(path, QSettings::IniFormat);
+            QVERIFY(settings.contains("pins/outline"));
+            QCOMPARE(settings.value("pins/outline").toBool(), !expected);
+        }
+    }
     void candidateHierarchyOcclusionAndClipping() {
         const QRect desktop(-1000, -400, 2000, 1000);
         QList<WindowTarget> targets = {{{-200, -100, 400, 300}, 1, false},
@@ -88,6 +116,48 @@ class StageETests : public QObject {
         QCOMPARE(list.last(), QRect(-200, -100, 400, 300));
         QVERIFY(!list.contains(QRect(-190, -90, 15, 15)));
         QVERIFY(targetCandidates(targets, {999, 500}, desktop).isEmpty());
+    }
+    void captureRevealCanBeInterrupted() {
+        const auto restore = qScopeGuard([] { Appearance::setOptions({}); });
+        const auto f = frame();
+        QVERIFY(f.valid());
+        SelectionSession s(f);
+        auto *v = view(s);
+        QVERIFY(v);
+        v->setAttribute(Qt::WA_DontShowOnScreen);
+        v->show();
+        const auto a = f.monitors.first().physical.topLeft()+QPoint(100,100);
+        const auto b = a+QPoint(110,87);
+        auto findWave = [&] { return v->findChild<QWidget *>("captureReveal"); };
+        Appearance::setOptions({true, false, false});
+        s.reveal(a);
+        QVERIFY(!findWave());
+        Appearance::setOptions({});
+        s.setRecordingMode(true);
+        s.reveal(a);
+        QVERIFY(!findWave());
+        s.setRecordingMode(false);
+        if (Appearance::options().reducedMotion || Appearance::options().highContrast)
+            QSKIP("Motion is disabled");
+        s.reveal(a);
+        auto *wave = findWave();
+        QVERIFY(wave && wave->isVisible());
+        QVERIFY(wave->testAttribute(Qt::WA_TransparentForMouseEvents));
+        QCOMPARE(wave->geometry(),v->rect());
+        s.press(v,a);
+        QVERIFY(!wave->isVisible());
+        s.release(v,b);
+        QCOMPARE(s.selectedImage(),cropFrame(f,s.selection()).convertToFormat(s.selectedImage().format()));
+        QTRY_VERIFY(!findWave());
+        QKeyEvent clear(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+        s.key(&clear);
+        s.reveal(a);
+        QVERIFY(findWave());
+        QTRY_VERIFY_WITH_TIMEOUT(!findWave(),1400);
+        s.reveal(a);
+        QVERIFY(findWave());
+        s.hide();
+        QTRY_VERIFY(!findWave());
     }
     void automaticClickTabManualDragAndDisable() {
         auto f = frame();

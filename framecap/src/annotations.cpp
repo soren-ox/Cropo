@@ -6,6 +6,7 @@
 #include <QPainterPathStroker>
 #include <QUndoCommand>
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 QPainterPath annotationInk(const Annotation &m) {
@@ -74,6 +75,179 @@ Annotation translated(Annotation mark, QPointF delta) {
     }
     return mark;
 }
+namespace {
+int difference(QRgb a, QRgb b) {
+    return std::abs(qRed(a) - qRed(b)) + std::abs(qGreen(a) - qGreen(b)) +
+           std::abs(qBlue(a) - qBlue(b)) + std::abs(qAlpha(a) - qAlpha(b));
+}
+
+// Use a narrow horizontal median to reject isolated neighbouring glyphs. Avoid
+// sampling the sides of a word, which often contain icons or the next word.
+QRgb edgeSample(const QImage &image, QRect word, int x, int y) {
+    std::array<QRgb, 7> samples;
+    for (int i = 0; i < 7; ++i) {
+        const int sx = std::clamp(x + i - 3, word.left(), word.right());
+        samples[i] = qPremultiply(image.pixelColor(sx, y).rgba());
+    }
+    std::sort(samples.begin(), samples.end(), [](QRgb a, QRgb b) { return qGray(a) < qGray(b); });
+    return samples[3];
+}
+
+struct Column {
+    int top, bottom;
+    QRgb first, last;
+    Column(const QImage &image, QRect word, int x)
+        : top(std::max(0, word.top() - 2)), bottom(std::min(image.height() - 1, word.bottom() + 2)) {
+        if (top == word.top() && bottom == word.bottom()) {
+            const int side = word.left() > 0 ? word.left() - 1 : std::min(image.width() - 1, word.right() + 1);
+            first = last = qPremultiply(image.pixelColor(side, word.center().y()).rgba());
+            return;
+        }
+        first = edgeSample(image, word, x, top == word.top() ? bottom : top);
+        last = edgeSample(image, word, x, bottom == word.bottom() ? top : bottom);
+    }
+    QRgb at(int y) const {
+        if (first == last || top == bottom) {
+            return first;
+        }
+        const int range = bottom - top;
+        const auto mix = [&](int a, int b) {
+            return (a * (bottom - y) + b * (y - top) + range / 2) / range;
+        };
+        return qRgba(mix(qRed(first), qRed(last)), mix(qGreen(first), qGreen(last)),
+                     mix(qBlue(first), qBlue(last)), mix(qAlpha(first), qAlpha(last)));
+    }
+};
+} // namespace
+
+QColor replacementInk(const QImage &source, const QVector<QRect> &words) {
+    // Weight recurring, strongly contrasting colours above antialiased edges.
+    struct Bin { qint64 weight = 0; int count = 0, r = 0, g = 0, b = 0; };
+    std::array<Bin, 4096> bins{};
+    int best = 0;
+    QRgb background = qRgb(255, 255, 255);
+    for (const auto &box : words) {
+        const QRect word = box.intersected(source.rect());
+        if (word.isEmpty()) {
+            continue;
+        }
+        for (int x = word.left(); x <= word.right(); x += 1 + word.width() / 512) {
+            const Column column(source, word, x);
+            for (int y = word.top(); y <= word.bottom(); y += 1 + word.height() / 48) {
+                background = column.at(y);
+                const QRgb pixel = source.pixelColor(x, y).rgba();
+                const int d = difference(qPremultiply(pixel), background);
+                if (qAlpha(pixel) < 64 || d < 24) {
+                    continue;
+                }
+                const int key = (qRed(pixel) >> 4) * 256 + (qGreen(pixel) >> 4) * 16 + (qBlue(pixel) >> 4);
+                auto &bin = bins[key];
+                bin.weight += d * d;
+                ++bin.count;
+                bin.r += qRed(pixel);
+                bin.g += qGreen(pixel);
+                bin.b += qBlue(pixel);
+                if (bin.weight > bins[best].weight) {
+                    best = key;
+                }
+            }
+        }
+    }
+    const auto &bin = bins[best];
+    if (!bin.count) {
+        return QColor(qGray(background) < 128 ? Qt::white : Qt::black);
+    }
+    return QColor(bin.r / bin.count, bin.g / bin.count, bin.b / bin.count);
+}
+
+QImage replacementBase(const QImage &source, const QList<Annotation> &marks) {
+    QImage base;
+    for (const auto &mark : marks) {
+        if (mark.tool != MarkTool::Text || mark.replacedWords.isEmpty()) {
+            continue;
+        }
+        if (base.isNull()) {
+            base = source.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            if (base.isNull()) {
+                return source;
+            }
+        }
+        for (const auto &box : mark.replacedWords) {
+            const auto word = box.intersected(source.rect());
+            if (word.isEmpty()) {
+                continue;
+            }
+            const int pad = word.height() >= 22 ? 2 : 1;
+            const auto area = word.adjusted(-pad, -pad, pad, pad).intersected(source.rect());
+            QVector<Column> columns;
+            columns.reserve(area.width());
+            for (int x = area.left(); x <= area.right(); ++x) {
+                columns.emplaceBack(source, word, x);
+            }
+            for (int y = area.top(); y <= area.bottom(); ++y) {
+                auto *row = reinterpret_cast<QRgb *>(base.scanLine(y));
+                for (int x = area.left(); x <= area.right(); ++x) {
+                    const QRgb color = columns.at(x - area.left()).at(y);
+                    // Extend only strokes that reach the OCR box boundary.
+                    if (!word.contains(x, y)) {
+                        const int sx = std::clamp(x, word.left(), word.right());
+                        const int sy = std::clamp(y, word.top(), word.bottom());
+                        if (difference(qPremultiply(source.pixelColor(sx, sy).rgba()), color) < 24) {
+                            continue;
+                        }
+                    }
+                    row[x] = color;
+                }
+            }
+        }
+    }
+    return base.isNull() ? source : base;
+}
+
+bool validReplacementAreas(const QList<Annotation> &marks, QSize sourceSize) {
+    qint64 remainingPixels = 32LL * 1024 * 1024;
+    int remainingWords = 8192;
+    const QRect image(QPoint(), sourceSize);
+    for (const auto &mark : marks) {
+        if (mark.replacedWords.isEmpty()) {
+            continue;
+        }
+        if (mark.tool != MarkTool::Text || mark.replacedWords.size() > remainingWords) {
+            return false;
+        }
+        remainingWords -= mark.replacedWords.size();
+        for (const auto &word : mark.replacedWords) {
+            if (!word.isValid() || !image.contains(word)) {
+                return false;
+            }
+            remainingPixels -= qint64(word.width()) * word.height();
+            if (remainingPixels < 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+class TranslationCommand : public QUndoCommand {
+  public:
+    TranslationCommand(AnnotationDocument *document, QList<Annotation> marks)
+        : doc_(document), marks_(std::move(marks)) {
+        setText(QStringLiteral("替换为译文"));
+    }
+    void redo() override {
+        doc_->marks_.append(marks_);
+        doc_->invalidate();
+    }
+    void undo() override {
+        doc_->marks_.resize(doc_->marks_.size() - marks_.size());
+        doc_->invalidate();
+    }
+
+  private:
+    AnnotationDocument *doc_;
+    QList<Annotation> marks_;
+};
 class MarkCommand : public QUndoCommand {
   public:
     enum Operation { Add, Replace, Remove };
@@ -149,17 +323,22 @@ QPainterPath AnnotationDocument::canvasPath() const {
     return path;
 }
 const QImage &AnnotationDocument::render() const {
-    if (!cache_.isNull() || source_.isNull()) {
+    return renderWithoutInk(-1);
+}
+const QImage &AnnotationDocument::renderWithoutInk(int omitted) const {
+    if ((!cache_.isNull() && omitted_ == omitted) || source_.isNull()) {
         return cache_;
     }
-    cache_ = QImage(source_.size(), QImage::Format_ARGB32_Premultiplied);
-    cache_.setColorSpace(source_.colorSpace());
-    cache_.fill(Qt::transparent);
+    omitted_ = omitted;
+    cache_ = replacementBase(source_, marks_).convertToFormat(QImage::Format_ARGB32_Premultiplied);
     {
         QPainter p(&cache_);
         p.setRenderHint(QPainter::Antialiasing);
-        p.drawImage(0, 0, source_);
-        for (const auto &mark : marks_) {
+        for (int i = 0; i < marks_.size(); ++i) {
+            if (i == omitted) {
+                continue;
+            }
+            const auto &mark = marks_.at(i);
             p.fillPath(annotationInk(mark), mark.color);
         }
     }
@@ -181,6 +360,24 @@ const QImage &AnnotationDocument::render() const {
 void AnnotationDocument::invalidate() {
     cache_ = {};
     emit changed();
+}
+bool AnnotationDocument::addTranslations(QList<Annotation> marks) {
+    if (marks.isEmpty() || marks.size() > 500 - marks_.size()) {
+        return false;
+    }
+    for (auto &mark : marks) {
+        if (mark.tool != MarkTool::Text || mark.text.trimmed().isEmpty() || mark.text.size() > 2048 ||
+            mark.replacedWords.isEmpty() || !mark.color.isValid() || !std::isfinite(mark.fontSize)) {
+            return false;
+        }
+        mark.fontSize = std::clamp(mark.fontSize, 8., 160.);
+        mark.points.clear();
+    }
+    if (!validReplacementAreas(marks_ + marks, source_.size())) {
+        return false;
+    }
+    history_.push(new TranslationCommand(this, std::move(marks)));
+    return true;
 }
 void AnnotationDocument::add(Annotation m) {
     if (marks_.size() >= 500 || m.tool == MarkTool::Select) {

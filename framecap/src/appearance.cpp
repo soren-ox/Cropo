@@ -228,6 +228,30 @@ QIcon Appearance::icon(const QString &name, QColor color) {
         p.drawLine(5, 5, 19, 5);
         p.drawLine(12, 5, 12, 20);
         p.drawLine(8, 20, 16, 20);
+    } else if (name == "translate") {
+        // Interlocking language tiles. Leave the shared corner transparent.
+        QPainterPath tile;
+        tile.moveTo(10, 10);
+        tile.lineTo(10, 4);
+        tile.quadTo(10, 2, 12, 2);
+        tile.lineTo(20, 2);
+        tile.quadTo(22, 2, 22, 4);
+        tile.lineTo(22, 12);
+        tile.quadTo(22, 14, 20, 14);
+        tile.lineTo(14, 14);
+        p.drawPath(tile);
+        p.drawRoundedRect(QRectF(2, 10, 12, 12), 2.1, 2.1);
+        p.setPen(QPen(color, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(QPolygonF{{13.7, 10.1}, {16.3, 4.85}, {18.9, 10.1}});
+        p.drawLine(QPointF(14.8, 8.4), QPointF(17.9, 8.4));
+        p.drawLine(QPointF(7.65, 12.55), QPointF(8.15, 13.65));
+        p.drawLine(QPointF(4.95, 14), QPointF(11.05, 14));
+        QPainterPath glyph;
+        glyph.moveTo(9.85, 14.1);
+        glyph.quadTo(9.1, 17.6, 5.3, 19.1);
+        glyph.moveTo(6.35, 15.3);
+        glyph.quadTo(7.8, 18.1, 10.7, 19.1);
+        p.drawPath(glyph);
     } else if (name == "ocr") {
         p.drawLine(3, 8, 3, 3);
         p.drawLine(3, 3, 8, 3);

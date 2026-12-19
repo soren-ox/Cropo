@@ -6,6 +6,8 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QFileDialog>
+#include <QFocusEvent>
+#include <QFontMetricsF>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QMessageBox>
@@ -18,6 +20,7 @@
 #include <QInputMethod>
 #include <QInputMethodEvent>
 #include <QScopedValueRollback>
+#include <QtMath>
 #include <algorithm>
 
 AnnotationCanvas::AnnotationCanvas(QWidget *parent)
@@ -40,10 +43,20 @@ AnnotationCanvas::AnnotationCanvas(QWidget *parent)
     connect(&Shortcuts::instance(), &Shortcuts::changed, this, textHint);
     textHint();
     text_->setFrameShape(QFrame::NoFrame);
+    text_->setLineWrapMode(QPlainTextEdit::NoWrap);
+    text_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    text_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    text_->viewport()->setAutoFillBackground(false);
+    text_->viewport()->setAttribute(Qt::WA_OpaquePaintEvent, false);
     text_->setTabChangesFocus(false);
     text_->document()->setDocumentMargin(0);
     text_->hide();
     text_->installEventFilter(this);
+    connect(text_, &QPlainTextEdit::textChanged, this, [this] {
+        if (!text_->isHidden()) {
+            layoutText();
+        }
+    });
 }
 void AnnotationCanvas::setDocument(DocumentPtr document) {
     cancelText();
@@ -120,6 +133,12 @@ void AnnotationCanvas::setFontSize(double value) {
     emit toolChanged();
 }
 void AnnotationCanvas::styleSelection() {
+    if (!text_->isHidden()) {
+        draft_.color = color_;
+        draft_.fontSize = fontSize_;
+        layoutText();
+        return;
+    }
     if (!document_ || selected_ < 0 || selected_ >= document_->marks().size()) {
         return;
     }
@@ -157,13 +176,8 @@ void AnnotationCanvas::paintEvent(QPaintEvent *) {
     p.scale(scale, scale);
     if ((dragging_ && moving_) || (!text_->isHidden() && textIndex_ >= 0)) {
         p.setClipPath(document_->canvasPath());
-        p.drawImage(0, 0, document_->source());
         const int omitted = dragging_ ? selected_ : textIndex_;
-        for (int i = 0; i < document_->marks().size(); ++i) {
-            if (i != omitted) {
-                p.fillPath(annotationInk(document_->marks()[i]), document_->marks()[i].color);
-            }
-        }
+        p.drawImage(0, 0, document_->renderWithoutInk(omitted));
     } else {
         p.drawImage(0, 0, document_->render());
     }
@@ -264,6 +278,7 @@ void AnnotationCanvas::mouseDoubleClickEvent(QMouseEvent *e) {
     }
 }
 void AnnotationCanvas::beginText(QPointF at, int index) {
+    selected_ = -1;
     textIndex_ = index;
     draft_ = {};
     draft_.tool = MarkTool::Text;
@@ -272,37 +287,72 @@ void AnnotationCanvas::beginText(QPointF at, int index) {
     draft_.fontSize = fontSize_;
     if (index >= 0) {
         draft_ = document_->marks()[index];
+        color_ = draft_.color;
+        fontSize_ = draft_.fontSize;
+        emit toolChanged();
     }
-    const auto r = imageRect();
-    const double scale = r.width() / document_->source().width();
-    const QPoint pos = (r.topLeft() + draft_.a * scale).toPoint();
-    const QRect bounds = r.intersected(QRectF(rect())).toRect();
-    const int w = std::max(1, std::min(280, bounds.width())),
-              h = std::max(1, std::min(108, bounds.height()));
-    text_->setGeometry(
-        std::clamp(pos.x(), bounds.left(), std::max(bounds.left(), bounds.right() - w + 1)),
-        std::clamp(pos.y(), bounds.top(), std::max(bounds.top(), bounds.bottom() - h + 1)), w, h);
-    const int pixels = std::max(8, qRound(draft_.fontSize * scale));
-    QFont font("Microsoft YaHei UI");
-    font.setPixelSize(pixels);
-    text_->setFont(font);
-    text_->setStyleSheet(
-        QString("QPlainTextEdit#annotationText{background:%3;color:%1;border:1px solid "
-                "%4;border-radius:9px;padding:6px;font-family:'Microsoft YaHei "
-                "UI';font-size:%2px;selection-background-color:%5;selection-color:%6;}")
-            .arg(draft_.color.name())
-            .arg(pixels)
-            .arg(QLatin1StringView(Appearance::Design::controlPanel),
-                 QLatin1StringView(Appearance::Design::focus),
-                 QLatin1StringView(Appearance::Design::selectionFill),
-                 QLatin1StringView(Appearance::Design::annotationDark)));
+    preedit_.clear();
     text_->setPlainText(draft_.text);
-    preediting_ = false;
+    layoutText();
     text_->show();
     text_->raise();
     text_->setFocus();
     text_->selectAll();
     update();
+}
+void AnnotationCanvas::resizeEvent(QResizeEvent *event) {
+    QWidget::resizeEvent(event);
+    if (!text_->isHidden()) {
+        layoutText();
+    }
+}
+void AnnotationCanvas::layoutText() {
+    if (!document_ || imageRect().isEmpty()) {
+        return;
+    }
+    const auto r = imageRect();
+    const double scale = r.width() / document_->source().width();
+    const int pixels = std::max(1, qRound(draft_.fontSize * scale));
+    const QString style =
+        QStringLiteral("QPlainTextEdit#annotationText{background:transparent;color:%1;"
+                       "border:none;padding:0;margin:0;font-family:'Microsoft YaHei UI';"
+                       "font-size:%2px;selection-background-color:%3;selection-color:%4;}")
+            .arg(draft_.color.name())
+            .arg(pixels)
+            .arg(QLatin1StringView(Appearance::Design::selectionFill),
+                 QLatin1StringView(Appearance::Design::annotationDark));
+    if (text_->styleSheet() != style) {
+        const QSignalBlocker styleChange(text_);
+        QFont font("Microsoft YaHei UI");
+        font.setPixelSize(pixels);
+        text_->setFont(font);
+        text_->setStyleSheet(style);
+        text_->ensurePolished();
+    }
+    // Match the export's explicit line breaks and edge fitting. Only the
+    // glyphs being edited should intercept clicks on the surrounding image.
+    auto preview = draft_;
+    preview.text = text_->toPlainText().left(2048);
+    if (!preedit_.isEmpty()) {
+        preview.text.insert(std::min<qsizetype>(text_->textCursor().position(), preview.text.size()),
+                            preedit_);
+    }
+    const auto origin = fitted(preview).a;
+    const QPoint pos = (r.topLeft() + origin * scale).toPoint();
+    const QRect bounds = r.intersected(QRectF(rect())).toRect();
+    const QFontMetricsF metrics(text_->font());
+    const auto lines = preview.text.split('\n');
+    qreal advance = 0;
+    for (const auto &line : lines) {
+        advance = std::max(advance, metrics.horizontalAdvance(line));
+    }
+    const int linesHeight = qCeil(metrics.height() + (lines.size() - 1) * metrics.lineSpacing());
+    const int w = std::min(bounds.width(), qCeil(advance) + text_->cursorWidth() + 5);
+    const int h = std::min(bounds.height(), linesHeight + 2);
+    if (w > 0 && h > 0) {
+        text_->setGeometry(std::clamp(pos.x(), bounds.left(), bounds.right() - w + 1),
+                           std::clamp(pos.y(), bounds.top(), bounds.bottom() - h + 1), w, h);
+    }
 }
 void AnnotationCanvas::commitText() {
     if (text_->isHidden() || !document_ || committing_) {
@@ -325,7 +375,7 @@ void AnnotationCanvas::commitText() {
         document_->remove(textIndex_);
     }
     textIndex_ = -1;
-    preediting_ = false;
+    preedit_.clear();
     update();
 }
 void AnnotationCanvas::cancelText() {
@@ -334,13 +384,14 @@ void AnnotationCanvas::cancelText() {
     }
     text_->hide();
     textIndex_ = -1;
-    preediting_ = false;
+    preedit_.clear();
     update();
 }
 bool AnnotationCanvas::eventFilter(QObject *object, QEvent *event) {
     if (object == text_) {
         if (event->type() == QEvent::InputMethod) {
-            preediting_ = !static_cast<QInputMethodEvent *>(event)->preeditString().isEmpty();
+            preedit_ = static_cast<QInputMethodEvent *>(event)->preeditString();
+            layoutText();
         }
         if (event->type() == QEvent::KeyPress) {
             auto *key = static_cast<QKeyEvent *>(event);
@@ -350,7 +401,7 @@ bool AnnotationCanvas::eventFilter(QObject *object, QEvent *event) {
                 return true;
             }
             if (Shortcuts::instance().matches("cancel", key)) {
-                if (preediting_) {
+                if (!preedit_.isEmpty()) {
                     QGuiApplication::inputMethod()->reset();
                     QInputMethodEvent clear;
                     QApplication::sendEvent(text_, &clear);
@@ -361,7 +412,8 @@ bool AnnotationCanvas::eventFilter(QObject *object, QEvent *event) {
                 return true;
             }
         }
-        if (event->type() == QEvent::FocusOut) {
+        if (event->type() == QEvent::FocusOut &&
+            static_cast<QFocusEvent *>(event)->reason() != Qt::PopupFocusReason) {
             QTimer::singleShot(0, this, [this] {
                 if (!text_->hasFocus()) {
                     commitText();
@@ -453,9 +505,21 @@ EditorBar::EditorBar(AnnotationCanvas *canvas, QWidget *parent, bool pinMode)
     auto *top = new QHBoxLayout;
     top->setSpacing(2);
     layout->addLayout(top);
-    auto button = [this, top](QString icon, QString label, int group = 2) {
+    // Selection overlays are monitor-sized. On a narrow portrait monitor,
+    // move the entire output lens to its own row instead of clipping actions.
+    const int available = parent && !pinMode ? parent->width() - 24 : 600;
+    const bool split = available < 572;
+    const bool compact = available < 396;
+    auto *outputs = top;
+    if (split) {
+        outputs = new QHBoxLayout;
+        outputs->setSpacing(2);
+        layout->addLayout(outputs);
+    }
+    auto button = [this, top, outputs, compact](QString icon, QString label, int group = 2) {
         auto *b = new ActionToolButton(this);
-        b->setFixedSize(36, 36);
+        const int edge = compact ? 32 : 36;
+        b->setFixedSize(edge, edge);
         b->setIcon(Appearance::icon(icon));
         b->setIconSize({22, 22});
         b->setToolTip(label);
@@ -464,7 +528,7 @@ EditorBar::EditorBar(AnnotationCanvas *canvas, QWidget *parent, bool pinMode)
         b->setProperty("sharedLens", true);
         b->setProperty("toolbarGroup", group);
         b->installEventFilter(this);
-        top->addWidget(b);
+        (group == 2 ? outputs : top)->addWidget(b);
         return b;
     };
     const QList<MarkTool> types = {MarkTool::Select, MarkTool::Rectangle, MarkTool::Ellipse,
@@ -494,7 +558,9 @@ EditorBar::EditorBar(AnnotationCanvas *canvas, QWidget *parent, bool pinMode)
         canvas->commitText();
         canvas->document()->history()->redo();
     });
-    top->addSpacing(9);
+    if (!split) {
+        top->addSpacing(9);
+    }
     auto *save = button("save", QStringLiteral("保存原始分辨率 PNG"));
     firstOutput_ = save;
     connect(save, &QToolButton::clicked, canvas, [canvas] {
@@ -505,6 +571,11 @@ EditorBar::EditorBar(AnnotationCanvas *canvas, QWidget *parent, bool pinMode)
     connect(ocr, &QToolButton::clicked, canvas, [canvas] {
         canvas->commitText();
         emit canvas->ocrRequested();
+    });
+    auto *translate = button("translate", QStringLiteral("英文替换为中文 · 本机翻译，可撤销"));
+    connect(translate, &QToolButton::clicked, canvas, [canvas] {
+        canvas->commitText();
+        emit canvas->translateRequested();
     });
     if (!pinMode) {
         auto *pin = button("pin", QStringLiteral("贴图并保留标注图层"));
@@ -548,13 +619,18 @@ EditorBar::EditorBar(AnnotationCanvas *canvas, QWidget *parent, bool pinMode)
         update();
     });
     auto *props = new QHBoxLayout;
-    props->setSpacing(6);
+    props->setSpacing(compact ? 2 : 6);
     layout->addLayout(props);
     dimensions_ = new QLabel;
     dimensions_->setObjectName("selectionDimensions");
     dimensions_->setMinimumWidth(78);
-    props->addWidget(dimensions_);
-    props->addStretch();
+    if (split) {
+        outputs->insertWidget(0, dimensions_);
+        outputs->insertStretch(1);
+    } else {
+        props->addWidget(dimensions_);
+        props->addStretch();
+    }
     for (const QString &color : {QString::fromLatin1(Appearance::Design::annotationRed),
                                  QString::fromLatin1(Appearance::Design::annotationBlue),
                                  QString::fromLatin1(Appearance::Design::annotationGreen),
@@ -562,7 +638,8 @@ EditorBar::EditorBar(AnnotationCanvas *canvas, QWidget *parent, bool pinMode)
                                  QString::fromLatin1(Appearance::Design::annotationWhite),
                                  QString::fromLatin1(Appearance::Design::annotationDark)}) {
         auto *b = new ActionToolButton;
-        b->setFixedSize(28, 28);
+        b->setFixedSize(compact ? 24 : 28, 28);
+        b->setFocusPolicy(Qt::TabFocus);
         b->setCheckable(true);
         b->setProperty("colorSwatch", true);
         colors_.append({QColor(color), b});
@@ -577,7 +654,8 @@ EditorBar::EditorBar(AnnotationCanvas *canvas, QWidget *parent, bool pinMode)
         });
     }
     widths_ = new GlassComboBox;
-    widths_->setFixedSize(80, 30);
+    widths_->setFixedSize(compact ? 72 : 80, 30);
+    widths_->setFocusPolicy(Qt::TabFocus);
     widths_->setAccessibleName(QStringLiteral("线宽（原图像素）"));
     widths_->addItems({"2 px", "3 px", "6 px", "10 px"});
     widths_->setCurrentIndex(1);
@@ -589,15 +667,18 @@ EditorBar::EditorBar(AnnotationCanvas *canvas, QWidget *parent, bool pinMode)
         }
     });
     fonts_ = new GlassComboBox;
-    fonts_->setFixedSize(80, 30);
+    fonts_->setFixedSize(compact ? 72 : 80, 30);
+    fonts_->setFocusPolicy(Qt::TabFocus);
     fonts_->setAccessibleName(QStringLiteral("字号（原图像素）"));
-    fonts_->addItems({"18 px", "28 px", "40 px", "64 px"});
+    for (int size : {18, 28, 40, 64}) {
+        fonts_->addItem(QString::number(size) + " px", size);
+    }
     fonts_->setCurrentIndex(1);
     fonts_->setToolTip(QStringLiteral("字号"));
     props->addWidget(fonts_);
-    connect(fonts_, &QComboBox::currentIndexChanged, canvas, [canvas](int i) {
+    connect(fonts_, &QComboBox::currentIndexChanged, canvas, [canvas, fonts = fonts_](int i) {
         if (i >= 0) {
-            canvas->setFontSize(QList<double>{18, 28, 40, 64}.at(i));
+            canvas->setFontSize(fonts->itemData(i).toDouble());
         }
     });
     const auto updateHints = [this, pinMode] {
@@ -650,6 +731,12 @@ void EditorBar::setRecordingMode(bool enabled) {
     auto *bottom = static_cast<QHBoxLayout *>(outer->itemAt(1)->layout());
     bottom->removeWidget(dimensions_);
     top->insertWidget(0, dimensions_);
+    if (outer->count() == 3) {
+        for (auto *b : {findChild<QToolButton *>("check"), lastOutput_}) {
+            bottom->removeWidget(b);
+            top->addWidget(b);
+        }
+    }
     outer->setSpacing(0);
     dimensions_->setMinimumWidth(104);
     adjustSize();
@@ -838,7 +925,12 @@ void EditorBar::sync() {
     redo_->setEnabled(doc && doc->history()->canRedo());
     const QSignalBlocker widthBlock(widths_), fontBlock(fonts_);
     widths_->setCurrentIndex(widths_->findText(QString::number(canvas_->penWidth()) + " px"));
-    fonts_->setCurrentIndex(fonts_->findText(QString::number(canvas_->fontSize()) + " px"));
+    // Translated labels are fitted to the original ink, often between presets.
+    const auto size = canvas_->fontSize();
+    const QString label = QString::number(size) + " px";
+    if (fonts_->count() > 4 && fonts_->itemText(4) != label) fonts_->removeItem(4);
+    if (fonts_->findText(label) < 0) fonts_->addItem(label, size);
+    fonts_->setCurrentIndex(fonts_->findText(label));
 }
 EditorWindow::EditorWindow(DocumentPtr doc, QWidget *parent)
     : RoundedDialog(parent), canvas_(new AnnotationCanvas(this)) {
@@ -911,6 +1003,8 @@ EditorWindow::EditorWindow(DocumentPtr doc, QWidget *parent)
     connect(canvas_, &AnnotationCanvas::pinRequested, this, [this] { close(); });
     connect(canvas_, &AnnotationCanvas::ocrRequested, this,
             [this] { showOcrWindow(canvas_->document()->render(), this); });
+    connect(canvas_, &AnnotationCanvas::translateRequested, this,
+            [this] { showTranslationWindow(canvas_); });
 }
 void EditorWindow::save() {
     if (saveDialog_) {

@@ -1,8 +1,16 @@
 #include "capturestudy.h"
 #include "control_lens.h"
+#include "pixelblend.h"
 #include "../resources/cropo-mark.h"
 #include <QApplication>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <array>
+#include <memory>
 #include <QMouseEvent>
+#include <QPaintEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QWindow>
@@ -69,6 +77,139 @@ void drawOrbit(QPainter &p, const QQuaternion &pose, double lift) {
     p.fillPath(front,graphite);
     p.strokePath(front,QPen(QColor(12,15,19,132),.45,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
 }
+
+constexpr QRect logoArea(184, 10, 252, 274);
+constexpr QPointF hatOrigin(-68, -143);
+
+// A view pair contains the same geometry and studio lights with the bulbs
+// switched off/on. Blend the actual indirect light on the fleece separately
+// for each lamp. The wire, fur and brass sockets stay sharp throughout.
+struct CrownView {
+    QImage dim;
+    std::array<QImage, 7> lit;
+    std::array<QPointF, 7> centers{};
+    explicit CrownView(int index) {
+        const auto base = QString(":/resources/winter/crown-%1-").arg(index+6, 2, 10, QChar('0'));
+        dim = QImage(base + "0.png").convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        const auto bright = QImage(base + "1.png").convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        static const auto positions = [] {
+            QFile file(":/resources/winter/lamps.json");
+            if (!file.open(QIODevice::ReadOnly)) return QJsonObject();
+            return QJsonDocument::fromJson(file.readAll()).object();
+        }();
+        const auto list = positions.value(QString::number(index)).toArray();
+        for (int i=0; i<7 && i<list.size(); ++i) {
+            auto xy = list[i].toArray();
+            if (xy.size()==2) centers[i]={xy[0].toDouble(), xy[1].toDouble()};
+            if (bright.isNull()) continue;
+            // Bake a soft falloff once per bulb, without a circular cut at
+            // the edge of its reflected light on the fleece.
+            lit[i]=bright.copy(QRect((centers[i]*3).toPoint()-QPoint(30,30),QSize(60,60)));
+            QPainter mask(&lit[i]);
+            QRadialGradient falloff(30,30,30);
+            falloff.setColorAt(.42,Qt::white);
+            falloff.setColorAt(1,Qt::transparent);
+            mask.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+            mask.fillRect(lit[i].rect(),falloff);
+        }
+    }
+    QImage shade(double t, const CrownView &other, double phase) const {
+        if (dim.isNull() || dim.size()!=other.dim.size()) return {};
+        QImage art=dim.copy();
+        if (phase>0) {
+            const unsigned weight=qRound(phase*256);
+            for(int y=0;y<art.height();++y) {
+                auto *row=reinterpret_cast<QRgb *>(art.scanLine(y));
+                const auto *adjacent=reinterpret_cast<const QRgb *>(other.dim.constScanLine(y));
+                for(int x=0;x<art.width();++x)
+                    row[x]=Optics::mixPixels(row[x],adjacent[x],weight);
+            }
+        }
+        art.setDevicePixelRatio(3);
+        QPainter p(&art);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        constexpr QRgb colours[]={0xff3020,0xffb436,0x00ec94,0xff9830,0x1386ff,0xff193e,0xffc058};
+        constexpr double rates[]={1.01, .74, 1.18, .91, .82, 1.08, .69};
+        for(int i=0;i<7;i++){
+            const auto pos=centers[i]*(1-phase)+other.centers[i]*phase;
+            const auto v=2*3.14159265*(t*rates[i]*.69+i*.38197);
+            const double u=std::clamp(.5+.55*std::sin(v)+.14*std::sin(v*1.93+i),0.,1.);
+            const double power=.045+.955*u*u*(3.-2.*u);
+            p.save();
+            const QRectF patch(pos.x()-10,pos.y()-10,20,20);
+            QRadialGradient glow(pos,12.);
+            QColor c=QColor::fromRgb(colours[i]);
+            c.setAlphaF(.55*power);
+            glow.setColorAt(0,c);
+            c.setAlphaF(.24*power);
+            glow.setColorAt(.38,c);
+            c.setAlpha(0);
+            glow.setColorAt(1,c);
+            p.setOpacity(.68*power*(1-phase));
+            p.drawImage(patch,lit[i]);
+            if (phase>0) {
+                p.setOpacity(.68*power*phase);
+                p.drawImage(patch,other.lit[i]);
+            }
+            p.setOpacity(1.);
+            p.setBrush(glow);
+            p.drawEllipse(pos,12.,12.);
+            QRadialGradient core(pos,3.15);
+            core.setColorAt(0,QColor(255,255,240,qRound(255*power)));
+            core.setColorAt(.41,QColor(255,251,215,qRound(211*power)));
+            core.setColorAt(1,QColor(255,235,185,0));
+            p.setBrush(core);
+            p.drawEllipse(pos,3.15,3.15);
+            p.restore();
+        }
+        return art;
+    }
+};
+const CrownView &viewFor(int index) {
+    static std::array<std::unique_ptr<CrownView>,13> views;
+    auto &view = views.at(index+6);
+    if (!view) view = std::make_unique<CrownView>(index);
+    return *view;
+}
+
+// Seed by index, so redraws and display scale changes never reshuffle the snow.
+void snow(QPainter &p, double seconds) {
+    p.save();
+    for (int i = 1; i <= 45; ++i) {
+        const double depth = std::fmod(i * .414214, 1.);
+        const double angle = i * 1.83 + seconds * (.5 + depth * .4);
+        const double x = 32 + std::fmod(i * 339.65, 552.) + 10 * std::sin(angle);
+        const double y = 17 + std::fmod(i * 97.31 + seconds * (12 + depth * 20), 258.);
+        // Stay clear of the wordmark, top controls and action dock.
+        const double edge = std::clamp((std::abs(x - 321) - 133) / 25., 0., 1.);
+        const double start = 17 + 72 * edge;
+        const double fade = std::clamp(std::min(y - start, 275 - y) / 32., 0., 1.);
+        if (fade == 0) continue;
+        const double r = 1 + depth * 1.7;
+        p.setOpacity(fade * (.47 + depth * .45));
+        if (i % 7 == 0) {
+            p.save();
+            p.translate(x, y);
+            p.rotate(angle * 22);
+            p.setPen(QPen(QColor(120, 165, 203, 170), 1.15, Qt::SolidLine, Qt::RoundCap));
+            for (int k = 0; k < 6; ++k) {
+                p.drawLine(QPointF(), QPointF(0, 3.5 + depth * 2));
+                p.drawLine(QPointF(-1.3, 3.2), QPointF(0, 2));
+                p.drawLine(QPointF(1.3, 3.2), QPointF(0, 2));
+                p.rotate(60);
+            }
+            p.restore();
+        } else {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(111, 158, 205, 116));
+            p.drawEllipse(QPointF(x, y + .5), r, r);
+            p.setBrush(QColor(255, 255, 255, 234));
+            p.drawEllipse(QPointF(x, y), r * .78, r * .78);
+        }
+    }
+    p.restore();
+}
 } // namespace
 
 CaptureStudy::CaptureStudy(QWidget *parent) : QWidget(parent) {
@@ -77,6 +218,19 @@ CaptureStudy::CaptureStudy(QWidget *parent) : QWidget(parent) {
     setAttribute(Qt::WA_Hover);
     setMouseTracking(true);
     qApp->installEventFilter(this);
+    // Independent of the high-refresh spring clock. Only rearm from a
+    // visible paint, so covered or minimised panels cannot queue frames.
+    snowfall_.setParent(this);
+    snowfall_.setObjectName("captureSnowfall");
+    snowfall_.setSingleShot(true);
+    snowfall_.setInterval(40);
+    connect(&snowfall_, &QTimer::timeout, this, [this] {
+        if (isVisible() && !about_ && window()->isActiveWindow() && !window()->isMinimized()) {
+            winterTime_ += Appearance::options().motion * std::min(.1, snowStep_.restart() / 1000.);
+            const QRegion field = QRegion(12, 81, W - 24, 201) + QRect(155, 10, 332, 71);
+            update(field);
+        }
+    });
     animation_.setStep([this](double dt) {
         bool live = false;
         for (auto *s : {&x_, &y_, &active_, &scale_}) {
@@ -100,7 +254,7 @@ CaptureStudy::CaptureStudy(QWidget *parent) : QWidget(parent) {
                 live=true;
             } else orientation_=QQuaternion();
         }
-        update(QRect(181,70,258,220));
+        update(logoArea);
         if (!live) {
             animation_.stop();
         }
@@ -115,8 +269,20 @@ QRectF CaptureStudy::finder() const {
     return f;
 }
 
+bool CaptureStudy::hitsLogo(QPointF point) const {
+    if (about_) return false;
+    // Include the holes in the mark, but leave the corners around it free
+    // for moving the window without accidentally starting a capture.
+    const auto delta = point - finder().center();
+    if (QPointF::dotProduct(delta, delta) <= 76.*76.) return true;
+    if (hat_.isNull()) return false;
+    // Keep the transparent area around the crown draggable as window chrome.
+    const QPoint px = ((hatPose_.inverted().map(point) - hatOrigin) * hat_.devicePixelRatio()).toPoint();
+    return hat_.valid(px) && qAlpha(hat_.pixel(px)) > 96;
+}
+
 void CaptureStudy::aim(QPointF point, bool inside) {
-    const bool hit = inside && QRectF(205, 89, 210, 172).contains(point);
+    const bool hit = inside && hitsLogo(point);
     const auto cursorShape=dragging_?Qt::ClosedHandCursor:hit?Qt::PointingHandCursor:Qt::ArrowCursor;
     if(cursor().shape()!=cursorShape)setCursor(cursorShape);
     if (Appearance::options().reducedMotion) {
@@ -131,6 +297,7 @@ void CaptureStudy::aim(QPointF point, bool inside) {
     }
 }
 bool CaptureStudy::eventFilter(QObject *o, QEvent *e) {
+    if (o == window() && e->type() == QEvent::WindowActivate) update();
     if (o==this && e->type()==QEvent::UngrabMouse && pressed_) {
         pressed_=dragging_=false;
         momentum_={};
@@ -172,10 +339,12 @@ void CaptureStudy::rotateTo(QPointF pos) {
     const auto angle=float(distance*.92);
     orientation_=(QQuaternion::fromAxisAndAngle(axis,angle)*orientation_).normalized();
     momentum_=momentum_*.25f+axis*float(std::min(620.,angle/seconds)*.75);
-    update(QRect(181,70,258,220));
+    update(logoArea);
 }
 void CaptureStudy::hideEvent(QHideEvent *e) {
     animation_.stop();
+    snowfall_.stop();
+    snowStep_.invalidate();
     dragging_=false;orientation_=QQuaternion();momentum_={};
     dock_ = {};
     sourceKey_ = 0;
@@ -187,7 +356,7 @@ void CaptureStudy::hideEvent(QHideEvent *e) {
 }
 void CaptureStudy::mousePressEvent(QMouseEvent *e) {
     if (e->button() == Qt::LeftButton) {
-        if (QRectF(205, 89, 210, 172).contains(e->position())) {
+        if (hitsLogo(e->position())) {
             pressed_ = true;
             dragging_=false;
             momentum_={};
@@ -207,7 +376,7 @@ void CaptureStudy::mouseReleaseEvent(QMouseEvent *e) {
         aim(e->position(),true);
         animation_.start();
         if(moved) return;
-        if (QRectF(205, 89, 210, 172).contains(e->position())) {
+        if (hitsLogo(e->position())) {
             if(!about_)emit activated();
         }
     }
@@ -218,7 +387,61 @@ void CaptureStudy::setAbout(bool open) {
     orientation_=QQuaternion();momentum_={};
     update();
 }
-void CaptureStudy::paintEvent(QPaintEvent *) {
+
+void CaptureStudy::paintLogo(QPainter &p, const QQuaternion &rotation, double lift) {
+    const auto dpr = std::max(2., devicePixelRatioF());
+    // Reuse the projected contours for the ambient animation. Dragging and
+    // spinning still draw directly at the display resolution.
+    if (dragging_ || animation_.isActive()) {
+        drawOrbit(p, rotation, lift);
+    } else {
+        if (orbit_.isNull() || orbit_.devicePixelRatio() != dpr ||
+            cachedRotation_ != rotation || cachedLift_ != lift) {
+            cachedRotation_ = rotation;
+            cachedLift_ = lift;
+            orbit_ = QImage(QSize(200, 200) * dpr, QImage::Format_ARGB32_Premultiplied);
+            orbit_.setDevicePixelRatio(dpr);
+            orbit_.fill(Qt::transparent);
+            QPainter ink(&orbit_);
+            ink.setRenderHint(QPainter::Antialiasing);
+            ink.translate(100, 100);
+            drawOrbit(ink, rotation, lift);
+        }
+        p.drawImage(QPointF(-100, -100), orbit_);
+    }
+
+    // The hat rests on the highest part of the projected disk. As the mark
+    // turns edge-on, the crown settles with it rather than floating above.
+    const auto n = rotation.rotatedVector({0, 0, 1});
+    const double projected = std::hypot(n.x(), n.z());
+    const double scale = 1 + lift * 3. / 69.;
+    p.scale(scale, scale);
+    p.translate(35 * n.x() * n.y(), 55 * (1 - projected));
+    p.rotate(-13 + 9 * n.x() * n.z());
+    p.scale(1 - .19 * n.x() * n.x(), 1);
+    hatPose_ = p.worldTransform();
+    const double yaw=std::clamp(-6.*n.x(),-6.,6.);
+    const int lower=int(std::floor(yaw));
+    const auto phase=yaw-lower;
+    if (yaw!=cachedYaw_ || winterTime_!=cachedWinterTime_) {
+        cachedYaw_=yaw;
+        cachedWinterTime_=winterTime_;
+        const auto &base=viewFor(lower);
+        hat_=base.shade(winterTime_,phase>0 ? viewFor(lower+1) : base,phase);
+    }
+    p.save();
+    p.scale(1.,.27);
+    QRadialGradient contact(0,-185,52);
+    contact.setColorAt(0,QColor(10,13,26,83));
+    contact.setColorAt(1,QColor(10,13,26,0));
+    p.setPen(Qt::NoPen);
+    p.setBrush(contact);
+    p.drawEllipse(QPointF(0,-185),52.,52.);
+    p.restore();
+    p.drawImage(hatOrigin, hat_);
+}
+
+void CaptureStudy::paintEvent(QPaintEvent *event) {
     QPainter p(this);
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
     const auto opt = Appearance::options();
@@ -232,6 +455,7 @@ void CaptureStudy::paintEvent(QPaintEvent *) {
         dock_=Appearance::Detail::lensPatch(plate,dock,dock.height()*.5);
     }
     auto glass = [&](QRectF box, double radius, const QImage &texture, bool focus = false) {
+        if (!event->region().intersects(box.adjusted(-17, -14, 17, 21).toAlignedRect())) return;
         if (opt.transparency > 0) {
             p.save();p.setPen(Qt::NoPen);
             QPainterPath outside;
@@ -261,6 +485,18 @@ void CaptureStudy::paintEvent(QPaintEvent *) {
     glass(dock, dock.height() * .5, dock_);
     glass(tools, 22, {});
 
+    if (!about_ && !opt.highContrast) snow(p, winterTime_);
+    if (!about_ && !opt.highContrast && !opt.reducedMotion && isVisible() &&
+        window()->isActiveWindow() && !window()->isMinimized()) {
+        if (!snowfall_.isActive()) {
+            if (!snowStep_.isValid()) snowStep_.start();
+            snowfall_.start();
+        }
+    } else {
+        snowfall_.stop();
+        snowStep_.invalidate();
+    }
+
     p.save();
     p.translate(f.center());
     if (about_) {
@@ -281,7 +517,7 @@ void CaptureStudy::paintEvent(QPaintEvent *) {
                                                       float(24*opt.motion*x_.value),0);
         auto rotation=dragging_ ? orientation_ : tilt*orientation_;
         if(opt.motion<1 && !dragging_)rotation=QQuaternion::slerp(QQuaternion(),rotation,float(opt.motion));
-        drawOrbit(p,rotation,opt.motion*(active_.value-scale_.value));
+        paintLogo(p,rotation,opt.motion*(active_.value-scale_.value));
     }
     p.restore();
 }

@@ -13,6 +13,12 @@ if (!(Test-Path -LiteralPath $ninja)) { $ninja = (Get-Command ninja -ErrorAction
 $ninja = $ninja.Replace('\', '/')
 $env:PATH = "$MingwRoot/bin;$QtRoot/bin;$env:PATH"
 $buildRoot = Join-Path $workspaceRoot 'work/framecap-build'
+$python = Join-Path $workspaceRoot 'work/dev-env/Scripts/python.exe'
+if (!(Test-Path -LiteralPath $python)) { $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source }
+function Install-CropoLanguageRuntime([string]$Root) {
+    & $python (Join-Path $projectRoot 'tools/prepare_language.py') --dest (Join-Path $Root 'tools/translate')
+    if ($LASTEXITCODE -ne 0) { throw 'Offline language runtime setup failed' }
+}
 $cxx = "$MingwRoot/bin/g++.exe"
 if (!(Test-Path -LiteralPath $cxx)) { $cxx = "$MingwRoot/bin/c++.exe" }
 & $cmake -S $projectRoot -B $buildRoot -G Ninja '-DCMAKE_BUILD_TYPE=Release' "-DCMAKE_PREFIX_PATH=$QtRoot" "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_CXX_COMPILER=$cxx" "-DCMAKE_RC_COMPILER=$MingwRoot/bin/windres.exe"
@@ -20,6 +26,7 @@ if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 & $cmake --build $buildRoot --parallel 4
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 & (Join-Path $projectRoot 'fetch-recording-backend.ps1') -Destination (Join-Path $buildRoot 'tools')
+Install-CropoLanguageRuntime -Root $buildRoot
 & (Join-Path (Split-Path $cmake) 'ctest.exe') --test-dir $buildRoot --output-on-failure
 $testExit = $LASTEXITCODE
 if (Test-Path (Join-Path $buildRoot 'stagea-tests.txt')) { Get-Content (Join-Path $buildRoot 'stagea-tests.txt') }
@@ -39,6 +46,8 @@ if ($Deploy) {
     Copy-Item -LiteralPath $binary.FullName, $buildInfo -Destination $releaseRoot
     New-Item -ItemType Directory -Path (Join-Path $releaseRoot 'tools') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $buildRoot 'tools/ffmpeg.exe') -Destination (Join-Path $releaseRoot 'tools/ffmpeg.exe')
+    # Reuse the verified cache, excluding extra models or local files in the development copy.
+    Install-CropoLanguageRuntime -Root $releaseRoot
     & "$QtRoot/bin/windeployqt.exe" --release --no-translations --no-opengl-sw --no-system-d3d-compiler --no-quick-import (Join-Path $releaseRoot 'Cropo.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Qt deployment failed' }
     Copy-Item -LiteralPath (Join-Path $projectRoot 'resources/qt.conf') -Destination $releaseRoot

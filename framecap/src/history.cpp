@@ -45,8 +45,10 @@ QString hash(const QByteArray &data) {
 }
 QByteArray bytes(QString path, qint64 limit = maxJson) {
     QFile file(path);
-    require(file.open(QIODevice::ReadOnly),
-            QStringLiteral("无法读取历史：%1").arg(file.errorString()));
+    if (!file.open(QIODevice::ReadOnly)) {
+        throw QStringLiteral("无法读取历史文件 %1：%2")
+            .arg(QFileInfo(path).fileName(), file.errorString());
+    }
     require(file.size() > 0 && file.size() <= limit, QStringLiteral("历史文件大小无效。"));
     return file.readAll();
 }
@@ -90,20 +92,24 @@ QJsonArray encodeMarks(const QList<Annotation> &marks) {
         for (auto p : m.points) {
             points.append(point(p));
         }
-        result.append(QJsonObject{{"tool", int(m.tool)},
-                                  {"a", point(m.a)},
-                                  {"b", point(m.b)},
-                                  {"points", points},
-                                  {"color", m.color.name(QColor::HexArgb)},
-                                  {"width", m.width},
-                                  {"fontSize", m.fontSize},
-                                  {"text", m.text}});
+        QJsonObject mark{{"tool", int(m.tool)}, {"a", point(m.a)}, {"b", point(m.b)},
+                         {"points", points}, {"color", m.color.name(QColor::HexArgb)},
+                         {"width", m.width}, {"fontSize", m.fontSize}, {"text", m.text}};
+        if (!m.replacedWords.isEmpty()) {
+            QJsonArray words;
+            for (const auto &word : m.replacedWords) {
+                words.append(QJsonArray{word.x(), word.y(), word.width(), word.height()});
+            }
+            mark["replacedWords"] = words;
+        }
+        result.append(mark);
     }
     return result;
 }
-QList<Annotation> decodeMarks(QJsonValue value) {
+QList<Annotation> decodeMarks(QJsonValue value, QSize size) {
     require(value.isArray() && value.toArray().size() <= 500, QStringLiteral("历史标注数量无效。"));
     QList<Annotation> result;
+    int remainingWords = 8192;
     for (const auto item : value.toArray()) {
         require(item.isObject(), QStringLiteral("历史标注无效。"));
         const auto o = item.toObject();
@@ -125,8 +131,24 @@ QList<Annotation> decodeMarks(QJsonValue value) {
         for (auto p : o["points"].toArray()) {
             m.points.append(readPoint(p));
         }
+        if (o.contains("replacedWords")) {
+            const auto words = o["replacedWords"].toArray();
+            require(m.tool == MarkTool::Text && !words.isEmpty() && words.size() <= remainingWords,
+                    QStringLiteral("历史译文区域数量无效。"));
+            remainingWords -= words.size();
+            for (const auto &value : words) {
+                const auto rect = value.toArray();
+                require(rect.size() == 4, QStringLiteral("历史译文区域无效。"));
+                const int x = rect[0].toInt(-1), y = rect[1].toInt(-1);
+                const int w = rect[2].toInt(-1), h = rect[3].toInt(-1);
+                require(x >= 0 && y >= 0 && w > 0 && h > 0 && w <= size.width() - x &&
+                            h <= size.height() - y, QStringLiteral("历史译文区域超出图片范围。"));
+                m.replacedWords.append(QRect(x, y, w, h));
+            }
+        }
         result.append(std::move(m));
     }
+    require(validReplacementAreas(result, size), QStringLiteral("历史译文区域总面积超限。"));
     return result;
 }
 QJsonObject readDocument(QString root, QString key) {
@@ -140,7 +162,7 @@ QJsonObject readDocument(QString root, QString key) {
     require(size.width() > 0 && size.height() > 0 && size.width() <= 16384 &&
                 size.height() <= 16384 && qint64(size.width()) * size.height() <= maxPixels,
             QStringLiteral("历史图片尺寸超限。"));
-    decodeMarks(doc["marks"]);
+    decodeMarks(doc["marks"], size);
     const auto path = root + "/images/" + doc["source"].toString() + ".png";
     QImageReader reader(path, "PNG");
     require(reader.size() == size, QStringLiteral("历史图片缺失或尺寸不匹配。"));
@@ -254,6 +276,20 @@ HistoryDiskResult load(QString root) {
     }
     const auto primary = root + "/state.json", previous = root + "/state.previous.json";
     if (!QFileInfo::exists(primary) && !QFileInfo::exists(previous)) {
+        // A portable copy may lose its indexes during temporary-folder cleanup.
+        // Never let the first empty startup commit delete surviving assets.
+        for (const auto &folder : {QString("documents"), QString("images"), QString("previews")}) {
+            const QDir dir(root + "/" + folder);
+            const auto files = dir.entryInfoList({folder == "documents" ? "*.json" : "*.png"},
+                                                  QDir::Files | QDir::Hidden | QDir::NoSymLinks);
+            for (const auto &file : files) {
+                if (hashName(file.completeBaseName())) {
+                    result.unsupported = true;
+                    result.error = QStringLiteral("历史索引丢失，已只读保护原有文件。请先备份 data/history 再恢复索引。");
+                    return result;
+                }
+            }
+        }
         return result;
     }
     try {
@@ -355,7 +391,7 @@ HistoryDiskResult commit(QString root, HistoryIndex index, QHash<QString, Docume
                         painter.setRenderHint(QPainter::SmoothPixmapTransform);
                         painter.scale(double(size.width()) / source.width(),
                                       double(size.height()) / source.height());
-                        painter.drawImage(0, 0, source);
+                        painter.drawImage(0, 0, replacementBase(source, snapshot.marks));
                         for (auto &mark : snapshot.marks) {
                             painter.fillPath(annotationInk(mark), mark.color);
                         }
@@ -405,7 +441,7 @@ OpenResult readImage(QString root, QString key) {
         result.snapshot.source = reader.read();
         require(!result.snapshot.source.isNull(),
                 QStringLiteral("历史图片解码失败：%1").arg(reader.errorString()));
-        result.snapshot.marks = decodeMarks(doc["marks"]);
+        result.snapshot.marks = decodeMarks(doc["marks"], result.snapshot.source.size());
     } catch (const QString &error) {
         result.error = error;
     }

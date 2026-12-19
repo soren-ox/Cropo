@@ -6,12 +6,15 @@
 #include <QWidget>
 
 class SelectionOverlay;
+class ScanLight;
+class ScanWave;
 class SelectionSession : public QObject {
     Q_OBJECT
   public:
     explicit SelectionSession(CaptureFrame frame, QObject *parent = nullptr);
     ~SelectionSession() override;
     void show();
+    void reveal(QPoint physicalOrigin);
     void hide();
     QImage selectedImage() const;
     DocumentPtr document() const {
@@ -30,6 +33,11 @@ class SelectionSession : public QObject {
     void requestOutput(bool save);
     void requestPin();
     void requestOcr();
+    void requestTranslation();
+    SelectionOverlay *activeView() const { return active_; }
+    void inspecting(bool active);
+    void scanning(bool active);
+    void scanSucceeded();
     bool automaticSelection() const {
         return automatic_;
     }
@@ -50,9 +58,11 @@ class SelectionSession : public QObject {
     void outputRequested(bool save);
     void pinRequested();
     void ocrRequested();
+    void translationRequested();
 
   private:
     void refresh();
+    void dismissReveal();
     void clear();
     CaptureFrame frame_;
     QRect selection_, original_;
@@ -65,6 +75,7 @@ class SelectionSession : public QObject {
     int candidateIndex_ = 0;
     int resizing_ = 0; // left=1, right=2, top=4, bottom=8
     QList<SelectionOverlay *> overlays_;
+    QList<QPointer<ScanWave>> reveals_;
     SelectionOverlay *active_ = nullptr;
     DocumentPtr document_;
 };
@@ -80,6 +91,10 @@ class SelectionOverlay : public QWidget {
         return canvas_;
     }
     void refresh(bool active, bool dragging);
+    void prepareReveal();
+    void inspecting(bool active);
+    void scanning(bool active);
+    void scanSucceeded();
     QRect movePointer(QPoint physical);
     void setRecordingMode(bool enabled) {
         bar_->setRecordingMode(enabled);
@@ -95,11 +110,22 @@ class SelectionOverlay : public QWidget {
     void keyPressEvent(QKeyEvent *) override;
 
   private:
+    struct LensPatch {
+        QRect source;
+        QSize logicalSize;
+        double radius = 0;
+        QImage image;
+    };
+    LensPatch hintLens_, loupeLens_;
+    QImage refracted(LensPatch &cache, QRect box, double radius) const;
+    QString hintText() const;
+    QRect hintRect(const QString &text) const;
     QRectF localSelection() const;
     SelectionSession *session_;
     MonitorInfo monitor_;
     EditorBar *bar_;
     AnnotationCanvas *canvas_;
+    ScanLight *light_ = nullptr;
     bool active_ = false;
     QPoint cursor_;
     QRect backdropSample_, backdropSelection_;

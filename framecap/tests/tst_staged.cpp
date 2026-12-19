@@ -185,6 +185,29 @@ class StageDTests : public QObject {
         QCOMPARE(restored.index().entries.first().id, first);
         QCOMPARE(restored.index().entries.size(), 1);
     }
+    void missingBothIndexesDoesNotPurgeScreenshots() {
+        QTemporaryDir folder;
+        QString key;
+        {
+            HistoryStore store(folder.path());
+            QTRY_VERIFY(store.ready());
+            store.remember(fixture());
+            QVERIFY(store.flush());
+            key = store.index().entries.first().document;
+        }
+        const auto path = folder.filePath("documents/" + key + ".json");
+        const auto bytes = read(path);
+        QVERIFY(!bytes.isEmpty());
+        QVERIFY(QFile::remove(folder.filePath("state.json")));
+        QVERIFY(QFile::remove(folder.filePath("state.previous.json")));
+        HistoryStore store(folder.path());
+        QTRY_VERIFY(store.ready());
+        QVERIFY(store.readOnly());
+        store.setPins({});
+        QVERIFY(!store.flush(100));
+        QCOMPARE(read(path), bytes);
+        QVERIFY(!QFileInfo::exists(folder.filePath("state.json")));
+    }
     void futureSchemaAndDoubleCorruptionAreReadOnly_data() {
         QTest::addColumn<QByteArray>("data");
         QTest::newRow("future") << QByteArray("{\"schemaVersion\":99}");
