@@ -59,8 +59,10 @@ class PinWindow : public QObject {
     bool frameEnabled_ = false;
     void contextMenu(QPoint physicalPosition);
     void movePhysical(QPoint position);
+    void finishDrag();
     void updateTitle();
     QImage image_, displayPixels_;
+    qint64 displayKey_ = 0;
     double opacity_ = 1, opacityRemainder_ = 0;
     QPointer<QWidget> opacityHint_;
     QTimer opacityHintTimer_;

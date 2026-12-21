@@ -3,6 +3,9 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -107,21 +110,29 @@ struct Rgb {
     }
 };
 
-Rgb sample(const QImage &image, float x, float y) {
-    const int h = image.height();
-    x = std::clamp(x - 0.5f, 0.0f, float(image.width() - 1));
-    y = std::clamp(y - 0.5f, 0.0f, float(h - 1));
-    const int x0 = int(x), y0 = int(y);
-    const int x1 = std::min(x0 + 1, image.width() - 1), y1 = std::min(y0 + 1, h - 1);
-    const auto read = [&](int col, int row) -> Rgb {
-        const auto *p = image.constScanLine(row) + col * 4;
-        return {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f};
-    };
-    const float tx = x - x0, ty = y - y0;
-    const Rgb top = read(x0, y0) * (1 - tx) + read(x1, y0) * tx;
-    const Rgb bottom = read(x0, y1) * (1 - tx) + read(x1, y1) * tx;
-    return top * (1 - ty) + bottom * ty;
-}
+// Read-only view of the RGBA texture. Avoid calling QImage accessors for
+// each of the twelve neighbouring texels of a dispersed sample.
+struct TextureView {
+    const uchar *data;
+    qsizetype stride;
+    int w, h;
+    explicit TextureView(const QImage &image)
+        : data(image.constBits()), stride(image.bytesPerLine()), w(image.width()), h(image.height()) {}
+    Rgb sample(float x, float y) const {
+        x = std::clamp(x - 0.5f, 0.0f, float(w - 1));
+        y = std::clamp(y - 0.5f, 0.0f, float(h - 1));
+        const int x0 = int(x), y0 = int(y);
+        const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+        const auto read = [&](int col, int row) -> Rgb {
+            const auto *p = data + row * stride + col * 4;
+            return {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f};
+        };
+        const float tx = x - x0, ty = y - y0;
+        const Rgb top = read(x0, y0) * (1 - tx) + read(x1, y0) * tx;
+        const Rgb bottom = read(x0, y1) * (1 - tx) + read(x1, y1) * tx;
+        return top * (1 - ty) + bottom * ty;
+    }
+};
 
 // Approximate a Gaussian by three separable box passes on machines without
 // D3D11. Work in premultiplied colour to exclude taps outside rounded corners.
@@ -132,6 +143,7 @@ QImage softwareCard(const QImage &texture, QSize output, const Constants &lens) 
     }
     float w = output.width() * .5f, h = output.height() * .5f;
     const auto band = .7f * std::min(w, h);
+    const TextureView tex(texture);
     const bool direct = texture.size()==output && lens.left==0 && lens.top==0 &&
                         std::abs(lens.stepX-1)<.00001 && std::abs(lens.stepY-1)<.00001;
     for (int y = 0; y < output.height(); ++y) {
@@ -150,11 +162,11 @@ QImage softwareCard(const QImage &texture, QSize output, const Constants &lens) 
             // Most of a full-card sample has sub-quantization displacement.
             // One direct texel gives at most a one-level colour difference.
             if (direct && k*std::max(std::abs(dx)*w,std::abs(dy)*h)<.0009f) {
-                const auto *c=texture.constScanLine(y)+4*x;
+                const auto *c=tex.data+y*tex.stride+4*x;
                 row[x]=qRgb(c[0],c[1],c[2]);
                 continue;
             }
-            auto rgb = sample(texture, lens.left + (x + .5f - dx * k * 2 * w) * lens.stepX,
+            auto rgb = tex.sample(lens.left + (x + .5f - dx * k * 2 * w) * lens.stepX,
                               lens.top + (y + .5f - dy * k * 2 * h) * lens.stepY);
             row[x] = qRgb(qRound(rgb.red * 255), qRound(rgb.green * 255), qRound(rgb.blue * 255));
         }
@@ -162,10 +174,35 @@ QImage softwareCard(const QImage &texture, QSize output, const Constants &lens) 
     auto pass = [](const QImage &from, QImage &to, int radius, bool vertical) {
         int width = from.width(), n = vertical ? from.height() : width;
         int stride = vertical ? width : 1, count = 2 * radius + 1;
+        const auto *src = reinterpret_cast<const QRgb *>(from.constBits());
+        auto *dst = reinterpret_cast<QRgb *>(to.bits());
         for (int i = 0; i < (vertical ? width : from.height()); ++i) {
             int offset = vertical ? i : i * width;
-            auto in = reinterpret_cast<const QRgb *>(from.constBits()) + offset;
-            auto out = reinterpret_cast<QRgb *>(to.bits()) + offset;
+            auto in = src + offset;
+            auto out = dst + offset;
+#if defined(__SSE2__)
+            // Average all BGRA channels together. For count <= 15 the
+            // rounded-up reciprocal errs by less than 1/count for any
+            // possible channel sum, so the rounded bytes match integer division.
+            if (count <= 15) {
+                const auto zero = _mm_setzero_si128();
+                const auto inv = _mm_set1_epi16(short((65536 + count - 1) / count));
+                auto pixel = [&](int j) {
+                    auto v = _mm_cvtsi32_si128(int(in[std::clamp(j, 0, n - 1) * stride]));
+                    return _mm_unpacklo_epi8(v, zero);
+                };
+                auto sum = _mm_set1_epi16(short(radius));
+                for (int j = -radius; j <= radius; ++j)
+                    sum = _mm_add_epi16(sum, pixel(j));
+                for (int j = 0; j < n; ++j) {
+                    auto avg = _mm_mulhi_epu16(sum, inv);
+                    out[j * stride] = QRgb(_mm_cvtsi128_si32(_mm_packus_epi16(avg, zero)));
+                    sum = _mm_add_epi16(_mm_sub_epi16(sum, pixel(j - radius)),
+                                        pixel(j + radius + 1));
+                }
+                continue;
+            }
+#endif
             int r = 0, g = 0, b = 0, a = 0;
             auto add = [&](int j, int sign) {
                 QRgb v = in[std::clamp(j, 0, n - 1) * stride];
@@ -208,6 +245,7 @@ QImage renderSoftware(const QImage &texture, QSize output, const Constants &lens
         return {};
     }
     const float halfW = lens.width * 0.5f, halfH = lens.height * 0.5f;
+    const TextureView tex(texture);
     const auto clamp = [](float value) { return std::clamp(value, 0.0f, 1.0f); };
     for (int y = 0; y < output.height(); ++y) {
         auto *row = reinterpret_cast<QRgb *>(result.scanLine(y));
@@ -218,6 +256,12 @@ QImage renderSoftware(const QImage &texture, QSize output, const Constants &lens
             const float cx = std::max(0.0f, qx), cy = std::max(0.0f, qy);
             const float len = std::sqrt(cx * cx + cy * cy);
             const float distance = len + std::min(0.0f, std::max(qx, qy)) - lens.radius;
+            if (distance <= -lens.rimWidth && lens.stepX == 1 && lens.stepY == 1 &&
+                lens.left == 0 && lens.top == 0 && tex.w >= output.width() && tex.h >= output.height()) {
+                const auto *c = tex.data + y * tex.stride + 4 * x;
+                row[x] = qRgb(c[0], c[1], c[2]);
+                continue;
+            }
             const float nx = std::copysign(len > 0 ? cx / len : float(qx > qy), px);
             const float ny = std::copysign(len > 0 ? cy / len : float(qx <= qy), py);
             const float edge = clamp(1 + distance / lens.rimWidth);
@@ -228,9 +272,9 @@ QImage renderSoftware(const QImage &texture, QSize output, const Constants &lens
             const float ox = -nx * shift, oy = -ny * shift;
             const float sx = lens.left + (x + 0.5f) * lens.stepX + ox;
             const float sy = lens.top + (y + 0.5f) * lens.stepY + oy;
-            const auto sharp = sample(texture, sx, sy);
-            const auto red = sample(texture, sx + ox * lens.dispersion, sy + oy * lens.dispersion);
-            const auto blue = sample(texture, sx - ox * lens.dispersion, sy - oy * lens.dispersion);
+            const auto sharp = tex.sample(sx, sy);
+            const auto red = tex.sample(sx + ox * lens.dispersion, sy + oy * lens.dispersion);
+            const auto blue = tex.sample(sx - ox * lens.dispersion, sy - oy * lens.dispersion);
             const Rgb color{red.red, sharp.green, blue.blue};
             const float rimLight = clamp(-0.64f * nx - 0.77f * ny);
             const float light = edge * edge * (0.088f * rimLight - 0.035f);

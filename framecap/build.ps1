@@ -38,10 +38,10 @@ foreach ($name in @('stagea-tests.xml','stageb-tests.xml','stagec-tests.xml','st
 }
 $binary = Get-Item -LiteralPath (Join-Path $buildRoot 'Cropo.exe')
 $buildInfo = Join-Path $buildRoot 'build-info.json'
-& (Join-Path $projectRoot 'tools/write_build_info.ps1') -Binary $binary.FullName -Root $projectRoot -Output $buildInfo
+& (Join-Path $projectRoot 'tools/write_build_info.ps1') -Binary $binary.FullName -Root $workspaceRoot -Output $buildInfo
 
 if ($Deploy) {
-    $releaseRoot = Join-Path $workspaceRoot 'outputs/cropo-0.5.9-stageE'
+    $releaseRoot = Join-Path $workspaceRoot 'outputs/cropo-0.5.9.1-stageE'
     New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null
     Copy-Item -LiteralPath $binary.FullName, $buildInfo -Destination $releaseRoot
     New-Item -ItemType Directory -Path (Join-Path $releaseRoot 'tools') -Force | Out-Null

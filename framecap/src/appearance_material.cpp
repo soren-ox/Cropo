@@ -108,8 +108,10 @@ QImage backdropPatch(const Region &region, bool live) {
             constexpr DWORD exclude = 0x11;
             bool scoped = live && GetWindowDisplayAffinity(h, &prior) && prior == WDA_NONE &&
                           SetWindowDisplayAffinity(h, exclude);
+            // DWM already composes the desktop. CAPTUREBLT can flash the
+            // hardware pointer on repeated reads. Leave actual captures alone.
             bool copied = (!live || scoped) && BitBlt(dc, 0, 0, width, height, desktopDC, pos.x,
-                                                      pos.y, SRCCOPY | CAPTUREBLT);
+                                                      pos.y, SRCCOPY);
             if (scoped) {
                 if (!SetWindowDisplayAffinity(h, prior)) {
                     SetWindowDisplayAffinity(h, WDA_NONE);
@@ -182,7 +184,7 @@ QImage cardFace(const QImage &refracted, QSize pixels, double scale, double tran
         paint.setOpacity(1);
     }
     // Cache the device-pixel mask. Only the four corners require compositing.
-    static QCache<QString,QImage> masks(16384);
+    static thread_local QCache<QString,QImage> masks(16384);
     const QString key=QStringLiteral("%1x%2@%3").arg(pixels.width()).arg(pixels.height()).arg(r);
     std::unique_ptr<QImage> local;
     auto *mask=masks.object(key);
@@ -252,6 +254,8 @@ void nativeBackdrop(QWidget *w) {
 namespace {
 struct PlateResult {
     QImage edge;
+    QImage plate;
+    double transmission=0;
     quint64 fingerprint=0;
     bool gpu=false;
 };
@@ -277,7 +281,12 @@ void publish(QWidget *w,const PlateResult &frame) {
     w->setProperty("liquidEdge",frame.edge);
     w->setProperty("liquidGeometry",w->geometry());
     w->setProperty("gpuEdge",frame.gpu);
-    w->setProperty("liquidPlate",QVariant());
+    if (!frame.plate.isNull() && frame.transmission == options().transparency) {
+        w->setProperty("plateTransparency", frame.transmission);
+        w->setProperty("liquidPlate", frame.plate);
+    } else {
+        w->setProperty("liquidPlate",QVariant());
+    }
 }
 QThreadPool *renderLane(){
     static auto *pool=[]{
@@ -288,10 +297,19 @@ QThreadPool *renderLane(){
     }();
     return pool;
 }
-void requestFrame(QWidget *w,QTimer *clock) {
-    if(!w->isVisible() || options().transparency<=0)return;
+void requestFrame(QWidget *w,QTimer *clock, bool beforeShow=false) {
+    const double transmission=options().transparency;
+    if(!w->isVisible() || transmission<=0 || w->property("movingGlass").toBool() ||
+       w->property("captureExcluded").toBool())return;
     if(w->isMinimized()){clock->start(150);return;}
     if(w->property("patchPending").toBool())return;
+    // Let controls and pins drag without competing with synchronous GDI
+    // readbacks. A newly opened popup still needs its first backdrop.
+    if (w->property("liquidGeometry").isValid() &&
+        ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) {
+        clock->start(32);
+        return;
+    }
     const auto region=describe(w);
     const auto geometry=w->geometry();
     const auto epoch=w->property("patchEpoch").toUInt();
@@ -301,8 +319,15 @@ void requestFrame(QWidget *w,QTimer *clock) {
     // call into a closing HWND from a pool that the event loop must drain.
     QElapsedTimer elapsed;
     elapsed.start();
-    const auto photo=backdropPatch(region,true);
-    if(photo.isNull()){
+    const QPointer<QWidget> guard(w);
+    w->setProperty("patchPending",true);
+    const auto photo=backdropPatch(region,!beforeShow);
+    if (!guard) return;
+    if (photo.isNull() || !w->isVisible() || epoch!=w->property("patchEpoch").toUInt() ||
+        geometry!=w->geometry() || w->property("movingGlass").toBool()) {
+        w->setProperty("patchPending",false);
+        if (!w->isVisible() || options().transparency<=0 || w->property("movingGlass").toBool())return;
+        if (!photo.isNull()) { clock->start(24); return; }
         // DWM can still be positioning the window at the first tick. Avoid
         // an idle-period wait for the very first layer, then back off.
         int retry=clock->property("retries").toInt();
@@ -311,20 +336,16 @@ void requestFrame(QWidget *w,QTimer *clock) {
         return;
     }
     clock->setProperty("retries",0);
-    // A synchronous native copy can pump messages if another window opens.
-    // Do not start work after the card was hidden in such a message.
-    if(!w->isVisible() || epoch!=w->property("patchEpoch").toUInt())return;
     auto *watch=new QFutureWatcher<PlateResult>(w);
-    w->setProperty("patchPending",true);
     QObject::connect(watch,&QFutureWatcher<PlateResult>::finished,w,[=] {
         const auto result=watch->result();
         watch->deleteLater();
         w->setProperty("patchPending",false);
-        if(!w->isVisible() || options().transparency<=0)return;
+        if(!w->isVisible() || options().transparency<=0 || w->property("movingGlass").toBool())return;
         if(epoch!=w->property("patchEpoch").toUInt() || geometry!=w->geometry()
                || region.scale!=w->devicePixelRatioF() ||
                region.id!=reinterpret_cast<HWND>(w->internalWinId())) {
-            clock->start(1);
+            if (!clock->isActive()) clock->start(16);
             return;
         }
         const bool changed=!result.edge.isNull();
@@ -336,8 +357,14 @@ void requestFrame(QWidget *w,QTimer *clock) {
     });
     // One job per window, serialized across windows. The worker owns no QWidget.
     // Capture only on demand and restore display affinity before doing optics.
-    watch->setFuture(QtConcurrent::run(renderLane(),[region,previous,valid,photo]{
-        return process(region,photo,previous.toULongLong(),valid);
+    watch->setFuture(QtConcurrent::run(renderLane(),[region,previous,valid,photo,transmission]{
+        auto frame = process(region,photo,previous.toULongLong(),valid);
+        if (!frame.edge.isNull()) {
+            frame.transmission = transmission;
+            frame.plate = cardFace(frame.edge, region.pixels, region.scale, transmission, true,
+                                   region.floating);
+        }
+        return frame;
     }));
 }
 }
@@ -379,7 +406,16 @@ void preparePatch(QWidget *w) {
     }
     clock->setProperty("idle",0);
     clock->setProperty("retries",0);
-    if(options().transparency>0)clock->start(0);
+    if(options().transparency<=0)return;
+    // QDialog has chosen its position, but the native window is still hidden.
+    // Start the first refraction alongside the initial paint. No affinity
+    // changes are needed until the first live refresh of the visible card.
+    if (!fixture && w->objectName()=="alpinePanel" && w->isVisible() &&
+        w->internalWinId() && !IsWindowVisible(reinterpret_cast<HWND>(w->internalWinId()))) {
+        requestFrame(w,clock,true);
+    } else {
+        clock->start(0);
+    }
 }
 
 void drawSurface(QPainter &p, QWidget *w, bool maskedFace) {

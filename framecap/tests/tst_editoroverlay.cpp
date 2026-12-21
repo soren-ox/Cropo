@@ -1,12 +1,33 @@
 #include "editor.h"
+#include "selection.h"
+#include "scanwave.h"
 #include <QApplication>
 #include <QDir>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPaintEvent>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTest>
 
 namespace {
+class PaintTracker : public QObject {
+  public:
+    QRegion area;
+    bool eventFilter(QObject *, QEvent *event) override {
+        if (event->type() == QEvent::Paint)
+            area += static_cast<QPaintEvent *>(event)->region();
+        return false;
+    }
+};
+
+void sendMouse(QWidget *widget, QEvent::Type type, QPointF at) {
+    const auto button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+    const auto buttons = type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton;
+    QMouseEvent event(type, at, widget->mapToGlobal(at), button, buttons, Qt::NoModifier);
+    QApplication::sendEvent(widget, &event);
+}
+
 QImage syntheticImage(QSize size = {640, 240}) {
     QImage image(size, QImage::Format_RGB32);
     QPainter painter(&image);
@@ -114,6 +135,172 @@ class EditorOverlayTests : public QObject {
             QCOMPARE(check->y(), cancel->y());
             QVERIFY(bar.rect().contains(check->geometry().united(cancel->geometry())));
         }
+    }
+
+    void captureSweepSharesOnePhaseAcrossPartialRepaints() {
+        const auto restore = qScopeGuard([] { Appearance::setOptions({true, false, false}); });
+        Appearance::setOptions({});
+        if (Appearance::options().reducedMotion || Appearance::options().highContrast)
+            QSKIP("Motion is disabled");
+        QWidget host;
+        host.setAttribute(Qt::WA_DontShowOnScreen);
+        host.resize(480, 300);
+        host.show();
+        auto *wave = ScanWave::reveal(&host, syntheticImage(host.size()), {130, 160});
+        QVERIFY(wave);
+        QTest::qWait(100);
+        const auto first = host.grab().toImage();
+        // An extra repaint without a timer delivery must use the exact same
+        // phase as the rest of the window, even if the GUI thread was busy.
+        QTest::qSleep(23);
+        QCOMPARE(host.grab().toImage(), first);
+        QTRY_VERIFY_WITH_TIMEOUT(host.grab().toImage() != first, 400);
+    }
+
+    void dragSelectionRepaintsOnlyChangedPixels() {
+        const QRect physical(-1000, 0, 1000, 750);
+        CaptureFrame frame;
+        frame.monitors = {{QStringLiteral("test"), physical, {0, 0, 800, 600},
+                           QGuiApplication::primaryScreen()}};
+        frame.physicalDesktop = physical;
+        frame.pixels = syntheticImage(physical.size());
+        SelectionSession session(frame);
+        auto *view = session.activeView();
+        QVERIFY(view);
+        view->setAttribute(Qt::WA_DontShowOnScreen);
+        view->show();
+        session.press(view, {-900, 90});
+        session.move({-113, 647});
+        QApplication::processEvents();
+        const auto before = view->grab().toImage();
+        PaintTracker tracker;
+        view->installEventFilter(&tracker);
+        session.move({-109, 649});
+        QTRY_VERIFY_WITH_TIMEOUT(!tracker.area.isEmpty(), 1000);
+        view->removeEventFilter(&tracker);
+        qint64 repainted = 0;
+        for (const auto &r : tracker.area) repainted += qint64(r.width()) * r.height();
+        qInfo() << "Selection drag repainted" << repainted << "of"
+                << view->width() * view->height() << "logical pixels";
+        QVERIFY(repainted < view->width() * view->height() / 4);
+        const auto after = view->grab().toImage();
+        QVERIFY(before != after);
+        const auto dpr = after.devicePixelRatio();
+        QRegion pixels;
+        for (const auto &r : tracker.area) {
+            pixels += QRectF(QPointF(r.topLeft()) * dpr, QSizeF(r.size()) * dpr).toAlignedRect();
+        }
+        for (int y = 0; y < after.height(); ++y) {
+            for (int x = 0; x < after.width(); ++x) {
+                if (before.pixel(x,y) != after.pixel(x,y)) QVERIFY(pixels.contains({x,y}));
+            }
+        }
+        session.release(view, {-109, 649});
+        QCOMPARE(session.selectedImage().size(), QSize(791, 559));
+        // A click outside cannot leave the previous capture available.
+        session.press(view, {-995, 5});
+        session.release(view, {-995, 5});
+        QVERIFY(session.selection().isEmpty());
+        QVERIFY(session.selectedImage().isNull());
+        QVERIFY(!view->canvas()->document());
+        QVERIFY(view->canvas()->isHidden());
+    }
+
+    void lostMouseCaptureRollsBackDrag_data() {
+        QTest::addColumn<int>("reason");
+        QTest::newRow("buttons-up") << int(QEvent::MouseMove);
+        QTest::newRow("ungrab") << int(QEvent::UngrabMouse);
+        QTest::newRow("deactivate") << int(QEvent::WindowDeactivate);
+    }
+
+    void lostMouseCaptureRollsBackDrag() {
+        QFETCH(int, reason);
+        auto interrupt = [reason](QWidget *target) {
+            if (reason == QEvent::MouseMove) {
+                const QPointF at(340, 180);
+                QMouseEvent idle(QEvent::MouseMove, at, target->mapToGlobal(at),
+                                 Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(target, &idle);
+            } else {
+                QEvent lost(static_cast<QEvent::Type>(reason));
+                QApplication::sendEvent(target, &lost);
+            }
+        };
+        CaptureFrame frame;
+        frame.physicalDesktop = {-1000, 0, 1000, 750};
+        frame.monitors = {{QStringLiteral("test"), frame.physicalDesktop, {0, 0, 800, 600},
+                           QGuiApplication::primaryScreen()}};
+        frame.pixels = syntheticImage(frame.physicalDesktop.size());
+        SelectionSession session(frame);
+        auto *view = session.activeView();
+        QVERIFY(view);
+        view->setAttribute(Qt::WA_DontShowOnScreen);
+        view->show();
+        sendMouse(view, QEvent::MouseButtonPress, {80, 100});
+        sendMouse(view, QEvent::MouseButtonRelease, {480, 300});
+        const auto original = session.selection();
+        const auto doc = session.document();
+        QVERIFY(doc);
+        sendMouse(view, QEvent::MouseButtonPress, {200, 160});
+        sendMouse(view, QEvent::MouseMove, {235, 185});
+        QVERIFY(session.selection() != original);
+        QEvent leave(QEvent::Leave);
+        QApplication::sendEvent(view, &leave);
+        QVERIFY(session.selection() != original); // Crossing displays keeps capture.
+        interrupt(view);
+        sendMouse(view, QEvent::MouseButtonRelease, {340, 180});
+        QCOMPARE(session.selection(), original);
+        QVERIFY(session.document() == doc);
+        QSignalSpy copied(&session, &SelectionSession::outputRequested);
+        session.requestOutput(false);
+        QCOMPARE(copied.count(), 1);
+
+        auto *canvas = view->canvas();
+        canvas->setTool(MarkTool::Rectangle);
+        sendMouse(canvas, QEvent::MouseButtonPress, {20, 20});
+        sendMouse(canvas, QEvent::MouseMove, {100, 80});
+        interrupt(canvas);
+        sendMouse(canvas, QEvent::MouseButtonRelease, {145, 110});
+        QCOMPARE(doc->history()->count(), 0);
+        // A normal release without an intervening move still records its final point.
+        sendMouse(canvas, QEvent::MouseButtonPress, {20, 20});
+        sendMouse(canvas, QEvent::MouseButtonRelease, {145, 110});
+        QCOMPARE(doc->marks().size(), 1);
+        QCOMPARE(doc->marks().first().b, canvas->toImage({145, 110}));
+    }
+
+    void dragAnnotationCommitsOnceAndCanBeInterrupted() {
+        auto document = std::make_shared<AnnotationDocument>(syntheticImage());
+        Annotation mark;
+        mark.tool = MarkTool::Pen;
+        mark.points = {{30, 60}, {180, 60}, {260, 120}};
+        mark.a = mark.points.first();
+        mark.b = mark.points.last();
+        document->add(mark);
+        AnnotationCanvas canvas;
+        canvas.resize(320, 120);
+        canvas.setDocument(document);
+        const auto baseline = canvas.grab().toImage();
+        sendMouse(&canvas, QEvent::MouseButtonPress, {60, 30});
+        for (int step = 1; step <= 30; ++step)
+            sendMouse(&canvas, QEvent::MouseMove, {60. + step, 30. + step});
+        QCOMPARE(document->marks().first(), mark);
+        const auto preview = canvas.grab().toImage();
+        QVERIFY(preview != baseline);
+        sendMouse(&canvas, QEvent::MouseButtonRelease, {90, 60});
+        QCOMPARE(document->history()->count(), 2);
+        QCOMPARE(document->marks().first(), translated(mark, {60, 60}));
+        document->history()->undo();
+        QCOMPARE(canvas.grab().toImage(), baseline);
+
+        // An edit from another view invalidates the index during a drag.
+        sendMouse(&canvas, QEvent::MouseButtonPress, {60, 30});
+        sendMouse(&canvas, QEvent::MouseMove, {120, 50});
+        document->remove(0);
+        const auto afterRemoval = canvas.grab().toImage();
+        sendMouse(&canvas, QEvent::MouseButtonRelease, {140, 80});
+        QVERIFY(document->marks().isEmpty());
+        QCOMPARE(canvas.grab().toImage(), afterRemoval);
     }
 
     void transparentTextOnCanvas() {

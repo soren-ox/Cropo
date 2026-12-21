@@ -11,6 +11,7 @@
 #include <QPainter>
 #include <QTemporaryDir>
 #include <QScopeGuard>
+#include <QSlider>
 #include <QPaintEvent>
 #include <QColorSpace>
 #include <cstdio>
@@ -74,6 +75,42 @@ class StageETests : public QObject {
         for (const auto *action : menu->actions()) {
             QVERIFY(action->text() != QStringLiteral("外观与辅助功能"));
         }
+    }
+    void levelPreviewAndInterruptedDragPersistFinalValue() {
+        QTemporaryDir temporary;
+        QVERIFY(temporary.isValid());
+        const auto path = temporary.filePath("settings.ini");
+        QSettings settings(path, QSettings::IniFormat);
+        settings.setValue("hotkey", "Ctrl+Alt+Shift+F11");
+        const auto restore = qScopeGuard([] { Appearance::setOptions({}); });
+        Controller controller(path);
+        QToolButton *preferences = nullptr;
+        for (auto *window : QApplication::topLevelWidgets()) {
+            if (window->objectName() == "alpinePanel")
+                preferences = window->findChild<QToolButton *>("capturePreferences");
+        }
+        QVERIFY(preferences);
+        preferences->click();
+        QWidget *dialog = nullptr;
+        for (auto *window : QApplication::topLevelWidgets())
+            if (window->objectName() == "preferences") dialog = window;
+        QVERIFY(dialog);
+        const auto system = Appearance::options();
+        auto *slider = dialog->findChild<QSlider *>("glass/transparency");
+        QVERIFY(slider);
+        slider->setSliderDown(true);
+        for (int i = 99; i >= 25; --i) slider->setValue(i);
+        if (system.transparency > 0) QTRY_COMPARE(Appearance::options().transparency, .25);
+        QVERIFY(!settings.contains("glass/transparency"));
+        slider->setValue(62);
+        QEvent lost(QEvent::UngrabMouse);
+        QApplication::sendEvent(slider, &lost);
+        QVERIFY(!slider->isSliderDown());
+        QCOMPARE(settings.value("glass/transparency").toInt(), 62);
+        slider->setValue(41);
+        QTest::qWait(50);
+        QCOMPARE(settings.value("glass/transparency").toInt(), 41);
+        if (system.transparency > 0) QCOMPARE(Appearance::options().transparency, .41);
     }
     void pinFramePreferencePersists() {
         const QTemporaryDir temporary;

@@ -9,7 +9,7 @@ import zipfile
 source = Path(__file__).resolve().parent
 workspace = source.parent
 outputs = workspace / 'outputs'
-release = outputs / 'cropo-0.5.9-stageE'
+release = outputs / 'cropo-0.5.9.1-stageE'
 build = workspace / 'work/framecap-build'
 qa = workspace / 'work/framecap-qa'
 dqa = qa / 'stageE'
@@ -73,7 +73,7 @@ def main():
     check(hotkey.get('passed') and hotkey.get('real_f2_enter_escape_cycles') == 3
         and hotkey.get('application_sha256') == app_hash, 'Current packaged real hotkey checks required')
     acceptance = load(dqa / 'stagee-acceptance.json')
-    check(acceptance.get('version') == '0.5.9' and acceptance.get('application_sha256') == app_hash
+    check(acceptance.get('version') == '0.5.9.1' and acceptance.get('application_sha256') == app_hash
         and not acceptance.get('pending'), 'Stage E acceptance has pending items or mismatched build')
 
     for name in ('README.md', 'THIRD_PARTY.md', '验收报告.md'):
@@ -102,11 +102,11 @@ def main():
         and p.name != 'manifest.json' and p.suffix != '.pyc')
     archives = []
     for directory, files, suffix in ((release, runtime, ''), (source, sources, '-source')):
-        write(directory/'manifest.json', {'product': 'Cropo', 'version': '0.5.9', 'stage': 'E',
+        write(directory/'manifest.json', {'product': 'Cropo', 'version': '0.5.9.1', 'stage': 'E',
             'gitCommit': build_info.get('gitCommit'),
             'files': [{'path': p.relative_to(directory).as_posix(), 'bytes': p.stat().st_size, 'sha256': sha(p)} for p in files]})
         files = files + [directory/'manifest.json']
-        target = outputs/('cropo-0.5.9-stageE'+suffix+'.zip')
+        target = outputs/('cropo-0.5.9.1-stageE'+suffix+'.zip')
         with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED, compresslevel=7) as zf:
             for path in files:
                 zf.write(path, (Path(directory.name)/path.relative_to(directory)).as_posix())
@@ -116,8 +116,8 @@ def main():
                 entry = (Path(directory.name)/path.relative_to(directory)).as_posix()
                 check(hashlib.sha256(zf.read(entry)).hexdigest() == sha(path), 'ZIP file hash mismatch')
         archives.append({'path': target.name, 'bytes': target.stat().st_size, 'sha256': sha(target)})
-    write(outputs/'cropo-0.5.9-stageE-delivery.json', {'archives': archives})
-    (outputs/'cropo-0.5.9-stageE-SHA256.txt').write_text(
+    write(outputs/'cropo-0.5.9.1-stageE-delivery.json', {'archives': archives})
+    (outputs/'cropo-0.5.9.1-stageE-SHA256.txt').write_text(
         ''.join(item['sha256']+'  '+item['path']+'\n' for item in archives), encoding='utf-8')
     print(json.dumps(archives, indent=2))
 

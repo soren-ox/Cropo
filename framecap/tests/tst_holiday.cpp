@@ -1,4 +1,6 @@
 #include "capturestudy.h"
+#include "control_lens.h"
+#include "liquidcontrols.h"
 #include "pixelblend.h"
 #include <QApplication>
 #include <QDir>
@@ -157,6 +159,72 @@ class HolidayTests : public QObject {
         QVERIFY(crop(initial, {245, 145, 130, 90}) != crop(spin, {245, 145, 130, 90}));
         hero.mouse(QEvent::MouseButtonRelease, {450, 181});
         QCOMPARE(clicks.size(), 2);
+    }
+
+    void interruptedDragRestoresCursor() {
+        Hero hero;
+        QSignalSpy clicks(&hero.scene, &CaptureStudy::activated);
+        const QPoint center(310, 175);
+        auto drag = [&] {
+            hero.mouse(QEvent::MouseButtonPress, center);
+            hero.mouse(QEvent::MouseMove, {445, 150});
+            QCOMPARE(hero.scene.cursor().shape(), Qt::ClosedHandCursor);
+            hero.mouse(QEvent::MouseMove, {-5, 140});
+            QCOMPARE(hero.scene.cursor().shape(), Qt::ClosedHandCursor);
+        };
+        drag();
+        QMouseEvent idle(QEvent::MouseMove, center, hero.scene.mapToGlobal(center),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&hero.scene, &idle);
+        QCOMPARE(hero.scene.cursor().shape(), Qt::PointingHandCursor);
+        hero.mouse(QEvent::MouseButtonRelease, center);
+        drag();
+        QEvent lost(QEvent::UngrabMouse);
+        QApplication::sendEvent(&hero.scene, &lost);
+        QCOMPARE(hero.scene.cursor().shape(), Qt::ArrowCursor);
+        drag();
+        hero.scene.setAbout(true);
+        QCOMPARE(hero.scene.cursor().shape(), Qt::ArrowCursor);
+        hero.scene.setAbout(false);
+        drag();
+        hero.panel.hide();
+        QCOMPARE(hero.scene.cursor().shape(), Qt::ArrowCursor);
+        QCOMPARE(clicks.size(), 0);
+    }
+
+    void releaseWinsOverStaleSwitchVelocity() {
+        Hero hero;
+        LiquidSwitch toggle("Test", &hero.panel);
+        toggle.show();
+        auto mouse = [&](QEvent::Type kind, int x, Qt::MouseButtons held) {
+            const auto button = kind == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+            const QPoint point(x, 23);
+            QMouseEvent event(kind, point, toggle.mapToGlobal(point), button, held, Qt::NoModifier);
+            QApplication::sendEvent(&toggle, &event);
+        };
+        mouse(QEvent::MouseButtonPress, 32, Qt::LeftButton);
+        mouse(QEvent::MouseMove, 56, Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, 28, Qt::NoButton);
+        QVERIFY(!toggle.isChecked());
+        mouse(QEvent::MouseButtonPress, 32, Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, 100, Qt::NoButton);
+        QVERIFY(toggle.isChecked());
+        QVERIFY(!toggle.isDown());
+    }
+
+    void lensInputFormats() {
+        // Odd-width RGB888 input includes padding and must never be read as QRgb.
+        QImage rgb(127, 87, QImage::Format_RGB888);
+        for (int y = 0; y < rgb.height(); ++y)
+            for (int x = 0; x < rgb.width(); ++x)
+                rgb.setPixelColor(x, y, QColor(2*x, 2*y, x+y));
+        rgb.setDevicePixelRatio(1.25);
+        const auto argb = rgb.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        const QRectF sample(-4, 48, 112, 31);
+        const auto patch = Appearance::Detail::lensPatch(rgb, sample, 15);
+        QVERIFY(!patch.isNull());
+        QCOMPARE(patch.devicePixelRatio(), 1.25);
+        QVERIFY(patch == Appearance::Detail::lensPatch(argb, sample, 15));
     }
 };
 

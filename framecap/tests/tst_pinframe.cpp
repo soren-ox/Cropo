@@ -1,7 +1,14 @@
 #include "pins.h"
+#include "historywindow.h"
 #include <QApplication>
+#include <QDir>
+#include <QFile>
 #include <QRegion>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
+#include <QToolButton>
 #include <algorithm>
 
 namespace {
@@ -50,6 +57,194 @@ void checkFrame(HWND owner) {
 class PinFrameTests : public QObject {
     Q_OBJECT
   private slots:
+    void dragCancellationAndCaptureTransfer() {
+        QImage image(120, 90, QImage::Format_ARGB32);
+        image.fill(Qt::green);
+        PinManager pins;
+        QString error;
+        auto *pin = pins.add(image, {120, 140}, &error, false);
+        QVERIFY2(pin, qPrintable(error));
+        auto *other = pins.add(image, {340, 140}, &error, false);
+        QVERIFY2(other, qPrintable(error));
+        const HWND hwnd = pin->handle();
+        const auto previous = GetCursor();
+        const auto restoreCursor = qScopeGuard([previous] { SetCursor(previous); });
+        QSignalSpy moved(pin, &PinWindow::changed);
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+        QCOMPARE(GetCapture(), hwnd);
+        QCOMPARE(GetCursor(), LoadCursorW(nullptr, IDC_SIZEALL));
+        for (int i = 0; i < 100; ++i) {
+            if (i % 10 == 0) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, 0);
+            QCOMPARE(GetCursor(), LoadCursorW(nullptr, IDC_SIZEALL));
+        }
+        pins.setFrameEnabled(true);
+        QCOMPARE(GetCapture(), hwnd);
+        SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd),
+                     MAKELPARAM(HTNOWHERE, WM_MOUSEMOVE));
+        QCOMPARE(GetCursor(), LoadCursorW(nullptr, IDC_SIZEALL));
+        QVERIFY(SetWindowPos(hwnd, nullptr, 170, 155, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
+        checkFrame(hwnd);
+        // A missing button-up must not leave the pointer captured or
+        // discard the last committed position.
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, 0);
+        QVERIFY(GetCapture() != hwnd);
+        QCOMPARE(moved.count(), 1);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+        QCOMPARE(moved.count(), 1);
+        QCOMPARE(bounds(hwnd).topLeft(), QPoint(170, 155));
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+        QCOMPARE(GetCapture(), hwnd);
+        SetCapture(other->handle());
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+        QCOMPARE(GetCapture(), other->handle());
+        ReleaseCapture();
+        QCOMPARE(moved.count(), 1);
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+        SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
+        QVERIFY(GetCapture() != hwnd);
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+        QVERIFY(pin->setZoom(1.5, bounds(hwnd).center(), &error));
+        const auto zoomed = bounds(hwnd);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+        QCOMPARE(bounds(hwnd), zoomed);
+        checkFrame(hwnd);
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+        pin->setInputTransparent(true);
+        QVERIFY(GetCapture() != hwnd);
+        pins.recoverAll();
+        QVERIFY(!pin->inputTransparent());
+    }
+    void unchangedSurfaceSkipsUploadButEditsStillRefresh() {
+        QImage image(120, 90, QImage::Format_ARGB32);
+        image.fill(Qt::green);
+        PinWindow pin(image);
+        QString error;
+        QVERIFY2(pin.open({120, 140}, &error), qPrintable(error));
+        QSignalSpy changed(&pin, &PinWindow::changed);
+        for (int i = 0; i < 50; ++i) {
+            QVERIFY(pin.setZoom(1, {140, 160}, &error));
+            QVERIFY(pin.setOpacity(1, &error));
+        }
+        QCOMPARE(changed.count(), 0);
+        pin.document()->setRounded(true);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(pin.physicalGeometry(), QRect(120, 140, 120, 90));
+        pin.document()->setRounded(false);
+        QCOMPARE(changed.count(), 2);
+    }
+    void historyDoesNotResetOnPinMovesOrReencodeOnOpen() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        HistoryStore store(tmp.path());
+        QImage image(120, 90, QImage::Format_ARGB32);
+        image.fill(Qt::green);
+        const auto older = store.remember(std::make_shared<AnnotationDocument>(image));
+        const auto id = store.remember(std::make_shared<AnnotationDocument>(image));
+        QVERIFY(!id.isEmpty());
+        QTRY_VERIFY(store.ready());
+        QCOMPARE(store.index().entries.first().id, id);
+        QCOMPARE(store.index().entries.last().id, older);
+        QVERIFY(store.flush());
+        const auto revision = store.index().entries.first().revision;
+        DocumentPtr document;
+        store.openDocument(id, [&](DocumentPtr doc, QString) { document = std::move(doc); });
+        QTRY_VERIFY(document);
+        QCOMPARE(store.remember(document), id);
+        QCOMPARE(store.index().entries.first().revision, revision);
+        HistoryWindow window(&store);
+        window.show();
+        auto *list = window.findChild<QListWidget *>("historyEntries");
+        QVERIFY(list);
+        QCOMPARE(list->count(), 2);
+        QTRY_VERIFY(!list->item(0)->icon().isNull());
+        const auto icon = list->item(0)->icon().cacheKey();
+        QSignalSpy resets(list->model(), &QAbstractItemModel::modelReset);
+        for (int i = 0; i < 32; ++i) {
+            store.setPins({{id, {i, 10}, 1, true}});
+        }
+        QVERIFY(store.flush());
+        QCOMPARE(resets.count(), 0);
+        QCOMPARE(list->item(0)->icon().cacheKey(), icon);
+        QSignalSpy changes(&store, &HistoryStore::changed);
+        store.setPins(store.index().pins);
+        QCOMPARE(changes.count(), 0);
+        auto *toggle = window.findChild<QToolButton *>("viewToggle");
+        QVERIFY(toggle);
+        toggle->click();
+        QTRY_COMPARE(list->visualItemRect(list->item(0)).height(), 78);
+        document->add(Annotation{});
+        QVERIFY(store.flush());
+        QCOMPARE(store.index().entries.first().revision, revision + 1);
+        QTRY_VERIFY(!list->item(0)->icon().isNull());
+    }
+    void oldReadCannotOverwriteAnEditThatAlreadyClosed() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        HistoryStore store(tmp.path());
+        QTRY_VERIFY(store.ready());
+        QImage source(120, 90, QImage::Format_ARGB32);
+        source.fill(Qt::green);
+        const auto id = store.remember(std::make_shared<AnnotationDocument>(source));
+        QVERIFY(store.flush());
+        DocumentPtr opened;
+        store.openDocument(id, [&](DocumentPtr doc, QString) { opened = std::move(doc); });
+        // The disk result is delivered through the event loop. Change and
+        // close the live document before that earlier completion is handled.
+        auto edited = std::make_shared<AnnotationDocument>(source);
+        edited->add(Annotation{});
+        QCOMPARE(store.remember(edited, id), id);
+        edited.reset();
+        QTRY_VERIFY(opened);
+        QCOMPARE(opened->marks().size(), 1);
+        QVERIFY(store.flush());
+    }
+    void existingEditSurvivesFullQueueCloseAndRetry() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        HistoryStore store(tmp.path());
+        QTRY_VERIFY(store.ready());
+        QImage image(120, 90, QImage::Format_ARGB32);
+        image.fill(Qt::green);
+        auto original = std::make_shared<AnnotationDocument>(image);
+        const auto id = store.remember(original);
+        QVERIFY(store.flush());
+        // Reserve the full queue without ever encoding or reading the two
+        // temporary image buffers. Remove them before pumping any events.
+        QList<QString> pressure;
+        for (int i = 0; i < 2; ++i) {
+            QImage buffer(8192, 4096, QImage::Format_RGBA8888);
+            QVERIFY(!buffer.isNull());
+            pressure.append(store.remember(std::make_shared<AnnotationDocument>(std::move(buffer))));
+            QVERIFY(!pressure.last().isEmpty());
+        }
+        original->add(Annotation{});
+        original.reset();
+        for (const auto &temporary : pressure) {
+            QVERIFY(store.removeEntry(temporary));
+        }
+        const QDir images(tmp.filePath("images"));
+        const auto blobs = images.entryList({"*.png"}, QDir::Files);
+        QCOMPARE(blobs.size(), 1);
+        const auto blob = images.filePath(blobs.first());
+        QVERIFY(QFile::rename(blob, blob + ".hold"));
+        QVERIFY(!store.flush());
+        QVERIFY(!store.lastError().isEmpty());
+        QVERIFY(QFile::rename(blob + ".hold", blob));
+        DocumentPtr opened;
+        store.openDocument(id, [&](DocumentPtr doc, QString) { opened = std::move(doc); });
+        QTRY_VERIFY(opened);
+        QCOMPARE(opened->marks().size(), 1);
+        opened.reset();
+        store.retry();
+        QVERIFY(store.flush());
+        QVERIFY(store.lastError().isEmpty());
+        store.openDocument(id, [&](DocumentPtr doc, QString) { opened = std::move(doc); });
+        QTRY_VERIFY(opened);
+        QCOMPARE(opened->marks().size(), 1);
+        QCOMPARE(opened->source().convertToFormat(image.format()), image);
+    }
     void geometryAndLifetime() {
         for (QSize size : {QSize(230, 120), QSize(100, 185), QSize(1, 1)}) {
             QImage image(size, QImage::Format_ARGB32);

@@ -8,11 +8,13 @@
 
 struct HistoryGroup {
     QString id, name;
+    bool operator==(const HistoryGroup &) const = default;
 };
 struct HistoryEntry {
     QString id, group = "default", created, updated, document;
     QSize size;
     int revision = 0;
+    bool operator==(const HistoryEntry &) const = default;
 };
 struct SavedPin {
     QString documentId;
@@ -20,8 +22,11 @@ struct SavedPin {
     double zoom = 1;
     bool topmost = true;
     double opacity = 1;
+    bool operator==(const SavedPin &) const = default;
 };
 struct DocumentSnapshot {
+    // An edit of an already committed document can reuse its immutable
+    // source from disk when the queued image budget is full.
     QImage source;
     QList<Annotation> marks;
     int revision = 0;
@@ -82,6 +87,8 @@ class HistoryStore : public QObject {
     void write();
     void fail(QString message);
     HistoryEntry *entry(QString id);
+    const DocumentSnapshot *latestSnapshot(const QString &id) const;
+    void trackDocument(const DocumentPtr &document, const QString &id);
     QString root_, lastError_;
     HistoryIndex index_;
     QByteArray lastManifest_;

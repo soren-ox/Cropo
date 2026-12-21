@@ -228,6 +228,12 @@ class GlassTests : public QObject {
         QApplication::sendEvent(&b, &lost);
         QVERIFY(!b.property("pressAnchor").isValid());
         QVERIFY(!b.property("interactionAnimating").toBool());
+        QVERIFY(!b.isDown());
+        QTest::mousePress(&b, Qt::LeftButton, Qt::NoModifier, {80, 20});
+        send({90, 22}, Qt::NoButton);
+        QVERIFY(!b.property("pressAnchor").isValid());
+        QVERIFY(!b.isDown());
+        QTest::mouseRelease(&b, Qt::LeftButton);
         b.hide();
         QVERIFY(!b.property("pressAnchor").isValid());
         dialog.hide();
@@ -466,6 +472,23 @@ class GlassTests : public QObject {
         surface.hide();
         QTest::qWait(180);
         QVERIFY(attachedShadows(h).isEmpty());
+        // Exercise both completion and cancellation after the first DIB
+        // allocation. Repeated fades must not retain a bitmap or DC per show.
+        surface.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&surface));
+        const DWORD baseline = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        QVERIFY(baseline != 0);
+        for (int i = 0; i < 8; ++i) {
+            surface.setProperty("entranceAnimating", false);
+            QCOMPARE(attachedShadows(h).size(), 1);
+            QTest::qWait(i % 2 ? 150 : 12);
+            surface.setProperty("entranceAnimating", true);
+            QVERIFY(attachedShadows(h).isEmpty());
+        }
+        QTest::qWait(30);
+        const DWORD remaining = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        qInfo() << "GDI objects before and after shadow fades" << baseline << remaining;
+        QVERIFY(remaining <= baseline + 2);
     }
     void shadowTracksRapidNativeChanges() {
         const auto restore = qScopeGuard([] { Appearance::setOptions({}); });
@@ -613,6 +636,37 @@ class GlassTests : public QObject {
         DwmFlush();
         QCOMPARE(cropFrame(captureDesktop(monitors), area), before);
         Appearance::setOptions({});
+    }
+    void nativeMoveDefersSamplingUntilRelease() {
+        Appearance::setOptions({true, false, false});
+        const auto reset = qScopeGuard([] { Appearance::setOptions({}); });
+        if (Appearance::options().transparency <= 0) QSKIP("Windows transparency disabled");
+        Pattern ground;
+        ground.setGeometry(30, 30, 640, 480);
+        ground.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&ground));
+        RoundedDialog surface;
+        surface.setWindowFlags(surface.windowFlags() | Qt::WindowStaysOnTopHint);
+        surface.setGeometry(80, 90, 320, 220);
+        surface.show();
+        const HWND hwnd = reinterpret_cast<HWND>(surface.winId());
+        auto *clock = surface.findChild<QTimer *>("cardRefresh");
+        QVERIFY(clock);
+        QTRY_VERIFY_WITH_TIMEOUT(surface.property("glassFingerprint").isValid(), 3000);
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+        QVERIFY(surface.property("movingGlass").toBool());
+        for (int i = 1; i <= 12; ++i) surface.move(80 + i * 5, 90 + i * 3);
+        QTest::qWait(100);
+        QVERIFY(!clock->isActive());
+        QVERIFY(!surface.property("glassFingerprint").isValid());
+        SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(surface.property("glassFingerprint").isValid(), 3000);
+        QCOMPARE(surface.property("liquidGeometry").toRect(), surface.geometry());
+        DWORD affinity = 1;
+        QVERIFY(GetWindowDisplayAffinity(hwnd, &affinity));
+        QCOMPARE(affinity, DWORD(WDA_NONE));
+        surface.hide();
+        QVERIFY(!clock->isActive());
     }
     void cardSuppressesTextAndRefreshesInPlace() {
         Appearance::setOptions({true, false, false});

@@ -81,8 +81,10 @@ class AnnotationCanvas : public QWidget {
     bool dragging_ = false, moving_ = false;
     QString preedit_;
     bool committing_ = false;
-    Annotation draft_, before_;
-    QPointF start_;
+    Annotation draft_;
+    QPainterPath movingInk_;
+    QRectF movingBounds_;
+    QPointF start_, moveOffset_;
     QRectF viewport_;
     QPlainTextEdit *text_;
 };

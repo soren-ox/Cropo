@@ -17,9 +17,11 @@ class HistoryWindow : public RoundedDialog {
 
   protected:
     void showEvent(QShowEvent *event) override;
+    bool eventFilter(QObject *object, QEvent *event) override;
 
   private:
     void refresh();
+    void updateStatus();
     void previews();
     void contextMenu(QPoint position);
     QString groupName(QString id) const;
@@ -31,5 +33,10 @@ class HistoryWindow : public RoundedDialog {
     QStackedLayout *results_;
     QPushButton *open_;
     QSet<QString> requested_;
+    QTimer previewTimer_;
+    QList<HistoryGroup> shownGroups_;
+    QList<HistoryEntry> shownEntries_;
+    QString shownFilter_;
+    bool shownReady_ = false;
     bool refreshing_ = false;
 };

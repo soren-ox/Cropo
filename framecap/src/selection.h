@@ -27,6 +27,7 @@ class SelectionSession : public QObject {
         return selection_;
     }
     void press(SelectionOverlay *view, QPoint point);
+    void cancelDrag(SelectionOverlay *owner = nullptr);
     void move(QPoint point);
     void release(SelectionOverlay *view, QPoint point);
     void key(QKeyEvent *event);
@@ -91,6 +92,7 @@ class SelectionOverlay : public QWidget {
         return canvas_;
     }
     void refresh(bool active, bool dragging);
+    void updateAperture(QRect before, QRect after);
     void prepareReveal();
     void inspecting(bool active);
     void scanning(bool active);
@@ -120,7 +122,7 @@ class SelectionOverlay : public QWidget {
     QImage refracted(LensPatch &cache, QRect box, double radius) const;
     QString hintText() const;
     QRect hintRect(const QString &text) const;
-    QRectF localSelection() const;
+    QRectF localRect(QRect physical) const;
     SelectionSession *session_;
     MonitorInfo monitor_;
     EditorBar *bar_;

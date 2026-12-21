@@ -70,6 +70,28 @@ QRect nativeRect(HWND window) {
     GetWindowRect(window, &r);
     return {r.left, r.top, r.right - r.left, r.bottom - r.top};
 }
+auto preserveClipboard() {
+    auto *clipboard = QApplication::clipboard();
+    QList<QPair<QString, QByteArray>> saved;
+    if (const auto *mime = clipboard->mimeData()) {
+        for (const auto &format : mime->formats()) {
+            saved.append({format, mime->data(format)});
+        }
+    }
+    return qScopeGuard([clipboard, saved] {
+        // Leave anything copied by another application during the test alone.
+        if (!clipboard->ownsClipboard()) return;
+        if (saved.isEmpty()) {
+            clipboard->clear();
+            return;
+        }
+        auto *mime = new QMimeData;
+        for (const auto &item : saved) {
+            mime->setData(item.first, item.second);
+        }
+        clipboard->setMimeData(mime);
+    });
+}
 } // namespace
 
 class StageBTests : public QObject {
@@ -78,7 +100,6 @@ class StageBTests : public QObject {
     QProcess fixture_;
     HWND target_ = nullptr;
     QPoint origin_;
-    QList<QPair<QString, QByteArray>> clipboard_;
     QPoint cursorBefore_;
     bool usedDesktopInput_ = false;
     int clicks() {
@@ -125,12 +146,6 @@ class StageBTests : public QObject {
     void initTestCase() {
         QVERIFY(directory_.isValid());
         cursorBefore_ = physicalCursor();
-        const auto *mime = QApplication::clipboard()->mimeData();
-        if (mime) {
-            for (const auto &format : mime->formats()) {
-                clipboard_.append({format, mime->data(format)});
-            }
-        }
         const QString state = directory_.filePath("hit-fixture.json");
         fixture_.start(QCoreApplication::applicationFilePath(), {"--hit-fixture", state});
         QVERIFY(fixture_.waitForStarted(3000));
@@ -164,11 +179,6 @@ class StageBTests : public QObject {
             mouse(MOUSEEVENTF_LEFTUP);
             SetCursorPos(cursorBefore_.x(), cursorBefore_.y());
         }
-        auto *mime = new QMimeData;
-        for (const auto &item : clipboard_) {
-            mime->setData(item.first, item.second);
-        }
-        QApplication::clipboard()->setMimeData(mime);
         if (fixture_.state() != QProcess::NotRunning) {
             fixture_.terminate();
             if (!fixture_.waitForFinished(1500)) {
@@ -178,6 +188,7 @@ class StageBTests : public QObject {
         }
     }
     void clipboardPngKeepsAlphaAndRejectsText() {
+        const auto restore = preserveClipboard();
         QString error;
         QVERIFY(copyImage(pattern(), &error));
         QCOMPARE(clipboardPinImage(&error).convertToFormat(QImage::Format_ARGB32), pattern());
@@ -274,6 +285,7 @@ class StageBTests : public QObject {
         settings.sync();
         Controller controller(settings.fileName());
         QString error;
+        const auto restore = preserveClipboard();
         QVERIFY(copyImage(pattern(), &error));
         usedDesktopInput_ = true;
         QVERIFY(SetCursorPos(origin_.x(), origin_.y()));

@@ -18,12 +18,14 @@ class CaptureStudy final : public QWidget {
     void showEvent(QShowEvent *) override;
     void paintEvent(QPaintEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
+    void mouseMoveEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
     void hideEvent(QHideEvent *) override;
     bool eventFilter(QObject *, QEvent *) override;
 
   private:
     void aim(QPointF point, bool inside);
+    void cancelGesture();
     bool hitsLogo(QPointF point) const;
     void paintLogo(QPainter &, const QQuaternion &, double lift);
     QRectF finder() const;

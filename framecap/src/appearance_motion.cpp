@@ -16,7 +16,6 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
   public:
     explicit SurfaceMotion(QObject *parent) : QObject(parent) {
         qApp->installNativeEventFilter(this);
-        qApp->installEventFilter(this);
         timer_.setStep([this](double dt) {
             for (auto it = surfaces_.begin(); it != surfaces_.end();) {
                 auto *surface = it.key();
@@ -54,6 +53,19 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
     }
     bool nativeEventFilter(const QByteArray &, void *message, qintptr *) override {
         const auto *msg = static_cast<MSG *>(message);
+        if (msg->message == WM_ENTERSIZEMOVE || msg->message == WM_EXITSIZEMOVE) {
+            // Windows owns a nested message loop during startSystemMove().
+            // Sampling the desktop inside it repeatedly changes capture affinity.
+            auto *w = QWidget::find(WId(msg->hwnd));
+            if (w && w->property("nativeSurface").toBool()) {
+                const bool moving = msg->message == WM_ENTERSIZEMOVE;
+                w->setProperty("movingGlass", moving);
+                auto *clock = w->findChild<QTimer *>("cardRefresh", Qt::FindDirectChildrenOnly);
+                if (clock && moving) clock->stop();
+                if (clock && !moving && w->isVisible() && Appearance::options().transparency > 0)
+                    clock->start(0);
+            }
+        }
         if (msg->message == WM_SETTINGCHANGE || msg->message == WM_THEMECHANGED ||
             msg->message == WM_DWMCOMPOSITIONCHANGED) {
             Appearance::refreshSystemOptions();
@@ -69,10 +81,9 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
 
   protected:
     bool eventFilter(QObject *object, QEvent *event) override {
+        // Installed only on registered surfaces, never on the global event queue.
         auto *w = qobject_cast<QWidget *>(object);
-        if (!w || !w->property("nativeSurface").toBool()) {
-            return false;
-        }
+        if (!w) return false;
         if (event->type() == QEvent::Show || event->type() == QEvent::Resize ||
             event->type() == QEvent::WinIdChange ||
             event->type() == QEvent::DevicePixelRatioChange) {
@@ -88,6 +99,7 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
                      event->type() == QEvent::DevicePixelRatioChange))) {
             auto *clock = w->findChild<QTimer *>("cardRefresh", Qt::FindDirectChildrenOnly);
             if (event->type() == QEvent::Hide || !clock) {
+                if (event->type() == QEvent::Hide) w->setProperty("movingGlass", QVariant());
                 Appearance::Detail::releasePatch(w);
                 if (clock) {
                     clock->stop();
@@ -102,9 +114,8 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
                     w->setProperty("liquidPlate", QVariant());
                     w->update();
                 }
-                if (!clock->isActive() || clock->remainingTime() > 16) {
-                    clock->start(12);
-                }
+                // Coalesce programmatic moves as well. Native drags resume at WM_EXITSIZEMOVE.
+                if (!w->property("movingGlass").toBool()) clock->start(24);
             }
         }
         if (event->type() == QEvent::Show && !Appearance::options().reducedMotion) {
@@ -177,6 +188,7 @@ void Appearance::Detail::registerSurface(QWidget *w) {
     if (!motion) {
         motion = new SurfaceMotion(qApp);
     }
+    w->installEventFilter(motion);
     QObject::connect(w, &QObject::destroyed, motion, [guard = QPointer<SurfaceMotion>(motion), w] {
         if (guard) {
             guard->forget(w);

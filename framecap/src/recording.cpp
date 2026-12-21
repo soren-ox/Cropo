@@ -225,7 +225,6 @@ RecordingWindow::RecordingWindow(Recorder *recorder, QWidget *parent)
     layout->addWidget(stop_);
     connect(stop_, &QPushButton::clicked, recorder, &Recorder::stop);
     connect(&timer_, &QTimer::timeout, this, &RecordingWindow::refresh);
-    timer_.start(250);
     connect(recorder, &Recorder::stateChanged, this, [this] {
         refresh();
         if (recorder_->state() == Recorder::Idle) {
@@ -241,6 +240,15 @@ RecordingWindow::RecordingWindow(Recorder *recorder, QWidget *parent)
 }
 void RecordingWindow::refresh() {
     const auto state = recorder_->state();
+    if (state == Recorder::Recording) {
+        // Align with the next visible second. There is no animated subsecond
+        // counter, and starting / stopping already emit stateChanged().
+        timer_.setTimerType(Qt::PreciseTimer);
+        timer_.setSingleShot(true);
+        timer_.start(1000 - int(recorder_->elapsedMs() % 1000));
+    } else {
+        timer_.stop();
+    }
     const auto seconds = recorder_->elapsedMs() / 1000;
     label_->setText(state == Recorder::Starting   ? QStringLiteral("正在准备…")
                     : state == Recorder::Stopping ? QStringLiteral("正在保存…")

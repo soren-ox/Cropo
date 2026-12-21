@@ -1,5 +1,6 @@
 #include "appearance_internal.h"
 #include <QPainter>
+#include <QPaintEvent>
 #include <QPainterPath>
 #include <QAction>
 #include "control_lens.h"
@@ -17,6 +18,11 @@ SurfaceMenu::SurfaceMenu(QWidget *parent) : QMenu(parent) {
     Appearance::roundWindow(this);
     registerSurface(this);
     selectionTimer_.setStep([this](double dt) {
+        const auto bounds = [this] {
+            return QRectF(selectionRect_.x(), selectionTop_.value, selectionRect_.width(),
+                          selectionHeight_.value).toAlignedRect().adjusted(-4, -5, 4, 6);
+        };
+        const auto previous = bounds();
         bool moving = false;
         for (auto *spring : {&selectionTop_, &selectionHeight_, &selectionOpacity_}) {
             spring->advance(dt, Appearance::Motion::menuLens);
@@ -30,7 +36,7 @@ SurfaceMenu::SurfaceMenu(QWidget *parent) : QMenu(parent) {
         if (!moving) {
             selectionTimer_.stop();
         }
-        update();
+        update(previous.united(bounds()).united(selectionRect_.adjusted(-4,-5,4,6)));
     });
 }
 namespace {
@@ -186,7 +192,7 @@ void SurfaceMenu::paintItem(QPainter &p, QAction *action, const QRect &r) {
     p.restore();
 }
 
-void SurfaceMenu::paintEvent(QPaintEvent *) {
+void SurfaceMenu::paintEvent(QPaintEvent *event) {
     syncSelection();
     QPainter p(this);
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
@@ -229,7 +235,8 @@ void SurfaceMenu::paintEvent(QPaintEvent *) {
     }
     for (auto *a : actions()) {
         if (a->isVisible()) {
-            paintItem(p, a, rowGeometry(this, a));
+            const auto row = rowGeometry(this, a);
+            if (event->region().intersects(row)) paintItem(p, a, row);
         }
     }
 }

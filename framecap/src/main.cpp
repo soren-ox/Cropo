@@ -12,7 +12,7 @@ int main(int argc, char **argv) {
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QApplication app(argc, argv);
     app.setApplicationName("Cropo");
-    app.setApplicationVersion("0.5.9");
+    app.setApplicationVersion("0.5.9.1");
     app.setOrganizationName("Framecap");
     app.setQuitOnLastWindowClosed(false);
     app.setWindowIcon(applicationIcon());

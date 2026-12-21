@@ -171,6 +171,10 @@ void LiquidSwitch::mouseMoveEvent(QMouseEvent *e) {
     if (!held_) {
         return;
     }
+    if (!(e->buttons() & Qt::LeftButton)) {
+        resetDrag();
+        return;
+    }
     double x = e->position().x();
     if (std::abs(x - startX_) > 3) {
         dragging_ = true;
@@ -182,20 +186,25 @@ void LiquidSwitch::mouseMoveEvent(QMouseEvent *e) {
     velocity_ = (x - lastX_) / dt;
     sample_.restart();
     lastX_ = x;
-    position_.target = unit(origin_ + (x - startX_) / 22.);
-    animate();
+    const auto next = unit(origin_ + (x - startX_) / 22.);
+    if (next == position_.target) return;
+    position_.target = next;
+    if (options().reducedMotion) animate();
+    else clock_.start();
 }
 void LiquidSwitch::mouseReleaseEvent(QMouseEvent *e) {
     if (!held_ || e->button() != Qt::LeftButton) {
         return;
     }
-    const bool drag = dragging_;
+    const double x = e->position().x();
+    const bool drag = dragging_ || std::abs(x - startX_) > 3;
     held_ = dragging_ = false;
     setDown(false);
     if (drag) {
-        bool on = sample_.elapsed() < 80 && std::abs(velocity_) > .11
+        // A compressed sequence can deliver the final movement only on release.
+        bool on = std::abs(x - lastX_) <= 3 && sample_.elapsed() < 80 && std::abs(velocity_) > .11
                       ? velocity_ > 0
-                      : origin_ + (e->position().x() - startX_) / 22. > .5;
+                      : origin_ + (x - startX_) / 22. > .5;
         setChecked(on);
         emit clicked(on);
     } else if (hitButton(e->position().toPoint())) {
@@ -393,7 +402,12 @@ void LiquidSlider::mousePressEvent(QMouseEvent *e) {
 }
 void LiquidSlider::mouseMoveEvent(QMouseEvent *e) {
     if (isSliderDown()) {
-        seek(e->position().x());
+        if (e->buttons() & Qt::LeftButton) {
+            seek(e->position().x());
+        } else {
+            setSliderDown(false);
+            animate();
+        }
     }
 }
 void LiquidSlider::mouseReleaseEvent(QMouseEvent *e) {

@@ -315,6 +315,11 @@ class ButtonMotion : public QObject {
             break;
         }
         case QEvent::MouseMove:
+            if (following_ && !(static_cast<QMouseEvent *>(event)->buttons() & Qt::LeftButton)) {
+                // The release may have gone to a popup or another application.
+                cancelContact();
+                break;
+            }
             if (following_ && !Appearance::options().reducedMotion) {
                 const auto pos = static_cast<QMouseEvent *>(event)->position();
                 auto delta = pos - pressOrigin_;
@@ -323,7 +328,9 @@ class ButtonMotion : public QObject {
                 }
                 pullX_.target = 3.1*std::tanh(delta.x()/27.);
                 pullY_.target = 2.65*std::tanh(delta.y()/24.);
-                animate();
+                // The frame clock consumes the latest target. Painting once
+                // per input report is wasteful on high polling-rate mice.
+                if (!timer_.isActive()) animate();
             }
             break;
         case QEvent::MouseButtonRelease:
@@ -354,12 +361,7 @@ class ButtonMotion : public QObject {
         case QEvent::WindowDeactivate:
         case QEvent::UngrabMouse:
         case QEvent::Hide:
-            glow_ = 0;
-            contact_.invalidate();
-            button_->setProperty("pressAnchor", QVariant());
-            following_ = hovered_ = false;
-            hoverY_.target = hover_.target = press_.target = pullX_.target = pullY_.target = 0;
-            snap();
+            cancelContact();
             break;
         default:
             break;
@@ -368,6 +370,12 @@ class ButtonMotion : public QObject {
     }
 
   private:
+    void cancelContact() {
+        if (following_) button_->setDown(false);
+        following_ = hovered_ = false;
+        hoverY_.target = hover_.target = press_.target = pullX_.target = pullY_.target = 0;
+        snap();
+    }
     void paintSwatch(QPainter &p, double selected, double hover, double press) const {
         const auto opt = Appearance::options();
         const QColor color = button_->property("swatchColor").value<QColor>();

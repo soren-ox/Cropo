@@ -12,6 +12,7 @@ class ScanWave : public QWidget {
                             double maxRadius = 0, double bandLogical = 0);
     void syncClock(QElapsedTimer clock) {
         clock_ = clock;
+        frameElapsed_ = -1;
         if (timer_.isActive()) timer_.start();
     }
     void setRunning(bool on);
@@ -29,9 +30,11 @@ class ScanWave : public QWidget {
     Mode mode_ = Waiting;
     void source(const QImage &image, QRectF area);
     void advance();
+    void renderBand(bool opening, double u, double band, double radius, double motion);
     double duration() const;
     QTimer timer_;
     QElapsedTimer clock_;
+    qint64 frameElapsed_ = -1;
     QRectF area_;
     QPointF origin_;
     double end_ = 0, band_ = 0;

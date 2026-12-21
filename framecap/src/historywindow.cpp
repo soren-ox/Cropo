@@ -4,6 +4,7 @@
 #include <QDateTime>
 #include <QHBoxLayout>
 #include <QLineEdit>
+#include <QPersistentModelIndex>
 #include <QPointer>
 #include <QScrollBar>
 #include <QShowEvent>
@@ -190,7 +191,8 @@ HistoryWindow::HistoryWindow(HistoryStore *store, QWidget *parent)
     list_->setIconSize({101, 61});
     list_->setSpacing(0);
     list_->setItemDelegate(new PhotoDelegate(list_));
-    list_->setUniformItemSizes(false);
+    // PhotoDelegate uses one viewport-dependent size per view mode.
+    list_->setUniformItemSizes(true);
     list_->setResizeMode(QListView::Adjust);
     list_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     auto changeView = [this, gridButton, listButton](bool grid) {
@@ -208,7 +210,7 @@ HistoryWindow::HistoryWindow(HistoryStore *store, QWidget *parent)
             if (list_->currentItem()) {
                 list_->scrollToItem(list_->currentItem());
             }
-            previews();
+            previewTimer_.start();
         });
     };
     connect(gridButton, &QToolButton::clicked, this, [changeView] { changeView(true); });
@@ -312,7 +314,11 @@ HistoryWindow::HistoryWindow(HistoryStore *store, QWidget *parent)
         }
     });
     connect(list_, &QListWidget::customContextMenuRequested, this, &HistoryWindow::contextMenu);
-    connect(list_->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] { previews(); });
+    previewTimer_.setSingleShot(true);
+    connect(&previewTimer_, &QTimer::timeout, this, &HistoryWindow::previews);
+    connect(list_->verticalScrollBar(), &QScrollBar::valueChanged, this,
+            [this] { previewTimer_.start(); });
+    list_->viewport()->installEventFilter(this);
     connect(store_, &HistoryStore::changed, this, [this] {
         if (isVisible()) {
             refresh();
@@ -322,6 +328,7 @@ HistoryWindow::HistoryWindow(HistoryStore *store, QWidget *parent)
             [this](const QString &error) { status_->setText(error); });
     connect(store_, &HistoryStore::loaded, this,
             [add, store] { add->setEnabled(!store->readOnly()); });
+    add->setEnabled(store->ready() && !store->readOnly());
     refresh();
 }
 QString HistoryWindow::groupName(QString id) const {
@@ -336,13 +343,36 @@ void HistoryWindow::showEvent(QShowEvent *event) {
     RoundedDialog::showEvent(event);
     refresh();
 }
+bool HistoryWindow::eventFilter(QObject *object, QEvent *event) {
+    if (event->type() == QEvent::Resize && object == list_->viewport()) {
+        previewTimer_.start();
+    }
+    return RoundedDialog::eventFilter(object, event);
+}
+void HistoryWindow::updateStatus() {
+    status_->setText(!store_->lastError().isEmpty()
+                         ? store_->lastError()
+                         : QStringLiteral("%1 条记录 · 保存在本机").arg(list_->count()));
+}
 void HistoryWindow::refresh() {
     if (refreshing_) {
         return;
     }
+    const auto group = groups_->currentData().toString();
+    const auto &data = store_->index();
+    // Pin position, opacity and other window state also emit changed().
+    // Preserve the live model, its focus, and decoded previews in that case.
+    if (shownReady_ == store_->ready() && shownFilter_ == group &&
+        shownGroups_ == data.groups && shownEntries_ == data.entries) {
+        updateStatus();
+        previewTimer_.start();
+        return;
+    }
     refreshing_ = true;
     const int scroll = list_->verticalScrollBar()->value();
-    const auto group = groups_->currentData().toString();
+    shownGroups_ = data.groups;
+    shownEntries_ = data.entries;
+    shownReady_ = store_->ready();
     const auto selected =
         list_->currentItem() ? list_->currentItem()->data(Qt::UserRole).toString() : QString();
     groups_->clear();
@@ -353,6 +383,7 @@ void HistoryWindow::refresh() {
     const int index = groups_->findData(group);
     groups_->setCurrentIndex(std::max(0, index));
     const auto filter = groups_->currentData().toString();
+    shownFilter_ = filter;
     list_->clear();
     requested_.clear();
     for (auto e : store_->index().entries) {
@@ -385,13 +416,11 @@ void HistoryWindow::refresh() {
                     : filter.isEmpty() ? QStringLiteral("这里会显示已保存、复制和贴出的截图")
                                        : QStringLiteral("这个分组还没有截图"));
     results_->setCurrentWidget(list_->count() ? static_cast<QWidget *>(list_) : empty_);
-    status_->setText(!store_->lastError().isEmpty()
-                         ? store_->lastError()
-                         : QStringLiteral("%1 条记录 · 保存在本机").arg(list_->count()));
+    updateStatus();
     list_->doItemsLayout();
     list_->verticalScrollBar()->setValue(scroll);
     refreshing_ = false;
-    QTimer::singleShot(0, this, [this] { previews(); });
+    previewTimer_.start();
 }
 void HistoryWindow::previews() {
     if (!isVisible()) {
@@ -402,8 +431,9 @@ void HistoryWindow::previews() {
         auto *item = list_->item(i);
         const auto id = item->data(Qt::UserRole).toString();
         if (!view.intersects(list_->visualItemRect(item))) {
-            item->setIcon({});
-            requested_.remove(id);
+            if (requested_.remove(id) && !item->icon().isNull()) {
+                item->setIcon({});
+            }
             continue;
         }
         if (requested_.contains(id)) {
@@ -411,20 +441,18 @@ void HistoryWindow::previews() {
         }
         requested_.insert(id);
         const QPointer<HistoryWindow> alive(this);
-        store_->preview(id, [alive, id](QImage image) {
-            if (!alive || !alive->isVisible() || image.isNull()) {
+        // A filter change or a newer revision invalidates the old model
+        // index even when a fresh row has exactly the same document ID.
+        const QPersistentModelIndex index(list_->indexFromItem(item));
+        store_->preview(id, [alive, index, id](QImage image) {
+            if (!alive || !index.isValid() || !alive->requested_.contains(id)) {
                 return;
             }
-            for (int row = 0; row < alive->list_->count(); ++row) {
-                auto *item = alive->list_->item(row);
-                if (item->data(Qt::UserRole).toString() == id &&
-                    alive->list_->viewport()
-                        ->rect()
-                        .adjusted(0, -160, 0, 160)
-                        .intersects(alive->list_->visualItemRect(item))) {
-                    item->setIcon(QPixmap::fromImage(image));
-                }
+            if (!alive->isVisible() || image.isNull()) {
+                alive->requested_.remove(id);
+                return;
             }
+            alive->list_->item(index.row())->setIcon(QPixmap::fromImage(image));
         });
     }
 }

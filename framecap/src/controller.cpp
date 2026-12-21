@@ -1052,11 +1052,28 @@ void Controller::showEnhancements() {
         control->setObjectName(key);
         control->setValue(level(settings_, key, legacy));
         preferences->addWidget(control);
-        connect(control, &QSlider::valueChanged, this, [this, key](int value) {
-            settings_.setValue(key, value);
-            applyLevels(settings_);
+        // Drag reports can outpace painting by an order of magnitude. Preview
+        // the latest value once per frame and persist only the final choice.
+        auto *preview = new QTimer(control);
+        preview->setTimerType(Qt::PreciseTimer);
+        preview->setSingleShot(true);
+        connect(preview, &QTimer::timeout, this, [this, key, control] {
+            const auto levelFor = [&](QString name, QString old) {
+                return .01 * (key == name ? control->value() : level(settings_, name, old));
+            };
+            Appearance::setOptions({false, false, false, levelFor("glass/motion", "glass/still"),
+                                    levelFor("glass/transparency", "glass/solid")});
         });
-        connect(control, &QSlider::sliderReleased, this, [this] { settings_.sync(); });
+        const auto commit = [this, key, control, preview] {
+            preview->stop();
+            settings_.setValue(key, control->value());
+            applyLevels(settings_);
+        };
+        connect(control, &QSlider::valueChanged, this, [control, preview, commit] {
+            if (!control->isSliderDown()) commit();
+            else if (!preview->isActive()) preview->start(16);
+        });
+        connect(control, &QSlider::sliderReleased, this, commit);
     };
     slider("glass/motion", "glass/still", QStringLiteral("动效强度"));
     slider("glass/transparency", "glass/solid", QStringLiteral("玻璃透明度"));

@@ -71,6 +71,7 @@ class LensRail final : public QWidget {
     }
     void hideEvent(QHideEvent *event) override {
         settle();
+        railPatch_ = lensPatch_ = {};
         QWidget::hideEvent(event);
     }
     void paintEvent(QPaintEvent *) override {
@@ -90,8 +91,14 @@ class LensRail final : public QWidget {
                 QPainterPath clip;
                 clip.addRoundedRect(box, radius, radius);
                 p.setClipPath(clip);
-                p.drawImage(box, Appearance::Detail::lensPatch(plate, box.translated(offset),
-                                                               radius, selected ? 1.17 : 1.02));
+                auto &patch = selected ? lensPatch_ : railPatch_;
+                const auto sample = box.translated(offset);
+                if (patch.key != plate.cacheKey() || patch.box != sample || patch.radius != radius) {
+                    patch = {plate.cacheKey(), sample, radius,
+                             Appearance::Detail::lensPatch(plate, sample, radius,
+                                                            selected ? 1.17 : 1.02)};
+                }
+                p.drawImage(box, patch.image);
                 p.restore();
             }
             p.save();
@@ -121,6 +128,13 @@ class LensRail final : public QWidget {
     }
 
   private:
+    struct Patch {
+        qint64 key = 0;
+        QRectF box;
+        double radius = 0;
+        QImage image;
+    };
+    Patch railPatch_, lensPatch_;
     void settle() {
         clock_.stop();
         position_.value = position_.target;

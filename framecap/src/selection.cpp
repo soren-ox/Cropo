@@ -37,6 +37,7 @@ SelectionSession::SelectionSession(CaptureFrame frame, QObject *parent)
     }
 }
 SelectionSession::~SelectionSession() {
+    dragging_ = false; // Deactivation during teardown must not refresh sibling overlays.
     qDeleteAll(overlays_);
 }
 void SelectionSession::show() {
@@ -119,6 +120,9 @@ QImage SelectionSession::selectedImage() const {
     return document_ ? document_->render() : QImage();
 }
 void SelectionSession::refresh() {
+    if (!dragging_ && selection_.isEmpty()) {
+        document_.reset();
+    }
     if (!dragging_ && !selection_.isEmpty() &&
         (!document_ || document_->source().size() != selection_.size() ||
          original_ != selection_)) {
@@ -157,12 +161,13 @@ void SelectionSession::hover(QPoint point) {
     candidate_ = candidates_.isEmpty() ? QRect() : candidates_.at(candidateIndex_);
     if (previous != candidate_) {
         for (auto *view : overlays_) {
-            view->update();
+            view->updateAperture(previous, candidate_);
         }
     }
 }
 void SelectionSession::press(SelectionOverlay *view, QPoint p) {
     dismissReveal();
+    cancelDrag();
     if (document_ && view->canvas()->selectionLocked()) {
         return;
     }
@@ -197,10 +202,21 @@ void SelectionSession::press(SelectionOverlay *view, QPoint p) {
     dragging_ = true;
     refresh();
 }
+void SelectionSession::cancelDrag(SelectionOverlay *owner) {
+    if (!dragging_ || (owner && owner != active_)) return;
+    // A native capture transfer can swallow the release. Restore the last
+    // completed selection and its document without raising an inactive window.
+    dragging_ = moving_ = false;
+    resizing_ = 0;
+    selection_ = original_;
+    candidate_ = pressedCandidate_ = {};
+    refresh();
+}
 void SelectionSession::move(QPoint p) {
     if (!dragging_) {
         return;
     }
+    const auto previous = selection_;
     const QPoint delta = p - anchor_;
     const auto bounds = frame_.physicalDesktop;
     if (moving_) {
@@ -224,9 +240,19 @@ void SelectionSession::move(QPoint p) {
     } else {
         selection_ = selectionBetween(anchor_, p, bounds);
     }
-    refresh();
+    // Press already hid the toolbars and canvases. While dragging, only
+    // the aperture moves, except at zero size where the hint and loupe return.
+    if (selection_ == previous) return;
+    for (auto *view : overlays_) {
+        if (previous.isEmpty() != selection_.isEmpty()) {
+            view->update();
+        } else if (!selection_.isEmpty()) {
+            view->updateAperture(previous, selection_);
+        }
+    }
 }
 void SelectionSession::release(SelectionOverlay *, QPoint p) {
+    if (!dragging_) return;
     move(p);
     const int threshold = active_ ? std::max(4, qRound(4 * active_->devicePixelRatioF())) : 4;
     if (!moving_ && !resizing_ && !pressedCandidate_.isEmpty() &&
@@ -475,11 +501,24 @@ QRect SelectionOverlay::loupeRect() const {
     return {std::clamp(local.x() + 24, 12, std::max(12, width() - 184)),
             std::clamp(local.y() + 24, 12, std::max(12, height() - 210)), 172, 198};
 }
-QRectF SelectionOverlay::localSelection() const {
-    const auto r = session_->selection();
+QRectF SelectionOverlay::localRect(QRect r) const {
     return QRectF(
         physicalToLocal(r.topLeft(), monitor_, size()),
         physicalToLocal(QPointF(r.x() + r.width(), r.y() + r.height()), monitor_, size()));
+}
+void SelectionOverlay::updateAperture(QRect before, QRect after) {
+    // Include both outlines and all eight moving handles, even when the
+    // rounded logical bounds agree at a fractional display scale.
+    constexpr int pad = 6;
+    const QRect a = localRect(before).toAlignedRect();
+    const QRect b = localRect(after).toAlignedRect();
+    QRegion dirty;
+    if (!before.isEmpty()) dirty |= a.adjusted(-pad, -pad, pad, pad);
+    if (!after.isEmpty()) dirty |= b.adjusted(-pad, -pad, pad, pad);
+    const QRect interior = a.intersected(b).adjusted(pad, pad, -pad, -pad);
+    if (!interior.isEmpty()) dirty -= interior;
+    dirty &= rect();
+    if (!dirty.isEmpty()) update(dirty);
 }
 void SelectionOverlay::refresh(bool active, bool dragging) {
     active_ = active;
@@ -488,7 +527,7 @@ void SelectionOverlay::refresh(bool active, bool dragging) {
         if (canvas_->document() != session_->document()) {
             canvas_->setDocument(session_->document());
         }
-        const auto local = localSelection();
+        const auto local = localRect(r);
         const auto geometry = local.toAlignedRect();
         canvas_->setGeometry(geometry);
         canvas_->setImageViewport(QRectF(local.topLeft() - geometry.topLeft(), local.size()));
@@ -496,11 +535,12 @@ void SelectionOverlay::refresh(bool active, bool dragging) {
         canvas_->setAttribute(Qt::WA_TransparentForMouseEvents, !canvas_->selectionLocked());
     } else {
         canvas_->hide();
+        if (!dragging && canvas_->document()) canvas_->setDocument({});
     }
     if (active && !dragging && !r.isEmpty()) {
         bar_->setDimensions(r.size());
         bar_->adjustSize();
-        const auto local = localSelection();
+        const auto local = localRect(r);
         int x = qRound(local.center().x() - bar_->width() / 2.0);
         int y = qRound(local.bottom()) + 12;
         if (y + bar_->height() > height() - 12) {
@@ -553,16 +593,7 @@ void SelectionOverlay::paintEvent(QPaintEvent *) {
                        monitor_.physical.size());
     p.drawImage(rect(), frame.pixels, source);
     const auto selection = session_->selection();
-    QRectF aperture;
-    if (!selection.isEmpty()) {
-        aperture = localSelection();
-    }
-    if (selection.isEmpty() && !session_->candidate().isEmpty()) {
-        const auto r = session_->candidate();
-        aperture = QRectF(
-            physicalToLocal(r.topLeft(), monitor_, size()),
-            physicalToLocal(QPointF(r.x() + r.width(), r.y() + r.height()), monitor_, size()));
-    }
+    const auto aperture = localRect(selection.isEmpty() ? session_->candidate() : selection);
     if (aperture.isEmpty()) {
         p.fillRect(rect(), outsideSelection);
     } else {
@@ -670,6 +701,7 @@ void SelectionOverlay::mousePressEvent(QMouseEvent *e) {
     }
 }
 void SelectionOverlay::mouseMoveEvent(QMouseEvent *e) {
+    if (!(e->buttons() & Qt::LeftButton)) session_->cancelDrag();
     movePointer(localToPhysical(e->position(), monitor_, size()));
 }
 QRect SelectionOverlay::movePointer(QPoint physical) {
@@ -678,11 +710,12 @@ QRect SelectionOverlay::movePointer(QPoint physical) {
     session_->move(cursor_);
     session_->hover(cursor_);
     // The caustic shadow extends below the lens. Repaint the old shadow as well.
-    const auto damage = old.united(loupeRect()).adjusted(-6, -6, 6, 6).intersected(rect());
+    const auto damage = (QRegion(old.adjusted(-6, -6, 6, 6)) |
+                         loupeRect().adjusted(-6, -6, 6, 6)).intersected(rect());
     if (session_->selection().isEmpty()) {
         update(damage);
     }
-    return damage;
+    return damage.boundingRect();
 }
 void SelectionOverlay::mouseReleaseEvent(QMouseEvent *e) {
     if (e->button() == Qt::LeftButton) {
@@ -695,6 +728,16 @@ void SelectionOverlay::mouseDoubleClickEvent(QMouseEvent *e) {
     }
 }
 bool SelectionOverlay::event(QEvent *e) {
+    if (e->type() == QEvent::UngrabMouse || e->type() == QEvent::WindowDeactivate ||
+        e->type() == QEvent::Hide) {
+        session_->cancelDrag(this);
+    }
+    if (e->type() == QEvent::Leave && monitor_.physical.contains(cursor_)) {
+        // The next mouse move on a different display goes to its own overlay.
+        // Remove this display's old magnifier instead of leaving a ghost.
+        if (session_->selection().isEmpty()) update(loupeRect().adjusted(-6, -6, 6, 6));
+        cursor_ = monitor_.physical.topLeft() - QPoint(1, 1);
+    }
     // QWidget normally consumes Tab for focus traversal before keyPressEvent.
     if (e->type() == QEvent::KeyPress) {
         auto *key = static_cast<QKeyEvent *>(e);

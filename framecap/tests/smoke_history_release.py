@@ -11,7 +11,7 @@ import time
 import uuid
 
 root = Path(__file__).resolve().parents[2]
-exe = root / 'outputs/cropo-0.5.9-stageE/Cropo.exe'
+exe = root / 'outputs/cropo-0.5.9.1-stageE/Cropo.exe'
 qa = root / 'work/framecap-qa/stageE/portable'
 qa.mkdir(parents=True, exist_ok=True)
 env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('QT_', 'QML'))}

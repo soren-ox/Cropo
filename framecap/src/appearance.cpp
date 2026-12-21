@@ -3,6 +3,7 @@
 #include <QFontDatabase>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmapCache>
 #include <QSettings>
 #include <windows.h>
 #include <dwmapi.h>
@@ -48,11 +49,16 @@ void Appearance::refreshSystemOptions() {
 void Appearance::setOptions(Options value) {
     value.motion = std::clamp(value.motion, 0., 1.);
     value.transparency = std::clamp(value.transparency, 0., 1.);
+    const auto before = options();
     preferences = value;
+    const auto after = options();
+    if (before.motion == after.motion && before.transparency == after.transparency &&
+        before.highContrast == after.highContrast) return;
+    const bool changeMode = (before.transparency > 0) != (after.transparency > 0);
     for (auto *w : QApplication::topLevelWidgets()) {
         if (w->property("nativeSurface").toBool()) {
-            nativeBackdrop(w);
-            w->update();
+            if (changeMode) nativeBackdrop(w);
+            if (w->isVisible()) w->update();
         }
     }
 }
@@ -172,7 +178,10 @@ void Appearance::polish(QWidget *w) {
     Detail::installHintFilter();
 }
 QIcon Appearance::icon(const QString &name, QColor color) {
-    QPixmap image(48, 48);
+    const auto key = QStringLiteral("cropo-icon/%1/%2").arg(name).arg(color.rgba());
+    QPixmap image;
+    if (QPixmapCache::find(key, &image)) return QIcon(image);
+    image = QPixmap(48, 48);
     image.fill(Qt::transparent);
     QPainter p(&image);
     p.scale(2, 2);
@@ -323,5 +332,7 @@ QIcon Appearance::icon(const QString &name, QColor color) {
         path.closeSubpath();
         p.drawPath(path);
     }
+    p.end();
+    QPixmapCache::insert(key, image);
     return QIcon(image);
 }

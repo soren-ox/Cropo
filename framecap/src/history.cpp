@@ -352,7 +352,18 @@ HistoryDiskResult commit(QString root, HistoryIndex index, QHash<QString, Docume
         for (auto &entry : index.entries) {
             if (updates.contains(entry.id)) {
                 const auto &snapshot = updates[entry.id];
-                const auto source = snapshot.source.convertToFormat(QImage::Format_RGBA8888);
+                auto source = snapshot.source;
+                if (source.isNull()) {
+                    // Keep only marks in the queue under memory pressure.
+                    // Decoding is confined to this worker. A missing source
+                    // fails the commit and retains the edit for retry.
+                    const auto previousDoc = readDocument(root, entry.document);
+                    const auto sourceKey = previousDoc["source"].toString();
+                    source = QImageReader(root + "/images/" + sourceKey + ".png", "PNG").read();
+                    require(!source.isNull() && source.size() == entry.size,
+                            QStringLiteral("历史原图读取失败，标注尚未保存。"));
+                }
+                source = source.convertToFormat(QImage::Format_RGBA8888);
                 require(!source.isNull(), QStringLiteral("历史原图为空。"));
                 QCryptographicHash digest(QCryptographicHash::Sha256);
                 digest.addData(QByteArray::number(source.width()) + "," +
@@ -458,8 +469,9 @@ HistoryStore::HistoryStore(QString root, QObject *parent)
         auto result = loader_.result();
         const auto additions = index_.entries;
         index_ = result.index;
-        for (auto e : additions) {
-            index_.entries.prepend(e);
+        if (!additions.isEmpty()) {
+            // Captures made while loading are already newest-first.
+            index_.entries = additions + index_.entries;
         }
         while (index_.entries.size() > 200) {
             QSet<QString> active;
@@ -507,9 +519,15 @@ HistoryStore::HistoryStore(QString root, QObject *parent)
             fail(result.error);
             return;
         }
-        for (auto saved : result.index.entries) {
+        for (const auto &saved : result.index.entries) {
+            if (!inFlight_.contains(saved.id)) {
+                continue;
+            }
             if (auto *current = entry(saved.id)) {
-                if (current->revision == saved.revision) {
+                // Keep the most recent durable source reachable even when a
+                // newer edit is pending. Older checkpoint files can already
+                // be pruned on the next commit. Never replace newer marks.
+                if (current->revision >= saved.revision) {
                     current->document = saved.document;
                 }
             }
@@ -551,9 +569,32 @@ void HistoryStore::dirty() {
     }
     emit changed();
 }
+void HistoryStore::trackDocument(const DocumentPtr &document, const QString &id) {
+    auto *raw = document.get();
+    liveIds_.insert(raw, id);
+    const auto weak = std::weak_ptr<AnnotationDocument>(document);
+    liveDocuments_[id] = weak;
+    connect(raw, &AnnotationDocument::changed, this, [this, weak, id] {
+        if (auto doc = weak.lock()) {
+            remember(doc, id);
+        }
+    });
+    connect(raw, &QObject::destroyed, this, [this, raw, id] {
+        liveIds_.remove(raw);
+        if (liveDocuments_.value(id).expired()) {
+            liveDocuments_.remove(id);
+        }
+    });
+}
 QString HistoryStore::remember(DocumentPtr document, QString existingId) {
     if (readOnly_ || !document || document->source().isNull()) {
         return {};
+    }
+    auto id = liveIds_.value(document.get());
+    // Reopening a pin or adding another view of the same live document is
+    // not an edit. Actual edits arrive via changed() with an explicit ID.
+    if (existingId.isEmpty() && !id.isEmpty() && entry(id)) {
+        return id;
     }
     const auto &source = document->source();
     if (source.width() > 16384 || source.height() > 16384 ||
@@ -578,25 +619,20 @@ QString HistoryStore::remember(DocumentPtr document, QString existingId) {
         count(s.source);
     }
     count(document->source());
+    QImage queuedSource = source;
     if (queuedBytes > 256LL * 1024 * 1024) {
-        fail(QStringLiteral("历史后台队列暂满，本次尚未录入。请保留贴图或先导出图片。"));
-        return {};
+        const auto *stored = id.isEmpty() ? nullptr : entry(id);
+        if (!stored || stored->document.isEmpty()) {
+            fail(QStringLiteral("历史后台队列暂满，本次尚未录入。请保留贴图或先导出图片。"));
+            return {};
+        }
+        // Existing pins never replace their source image. Persist edits even
+        // if the pin closes before the current batch has finished writing.
+        queuedSource = {};
     }
-    auto id = liveIds_.value(document.get());
     if (id.isEmpty()) {
         id = existingId.isEmpty() ? uuid() : existingId;
-    }
-    if (!liveIds_.contains(document.get())) {
-        liveIds_.insert(document.get(), id);
-        const auto weak = std::weak_ptr<AnnotationDocument>(document);
-        auto *raw = document.get();
-        liveDocuments_[id] = weak;
-        connect(raw, &AnnotationDocument::changed, this, [this, weak, id] {
-            if (auto doc = weak.lock()) {
-                remember(doc, id);
-            }
-        });
-        connect(raw, &QObject::destroyed, this, [this, raw] { liveIds_.remove(raw); });
+        trackDocument(document, id);
     }
     auto *current = entry(id);
     if (!current) {
@@ -622,12 +658,12 @@ QString HistoryStore::remember(DocumentPtr document, QString existingId) {
     }
     current->updated = now();
     ++current->revision;
-    pending_[id] = {document->source(), document->marks(), current->revision};
+    pending_[id] = {std::move(queuedSource), document->marks(), current->revision};
     dirty();
     return id;
 }
 void HistoryStore::setPins(QList<SavedPin> pins) {
-    if (readOnly_) {
+    if (readOnly_ || (lastError_.isEmpty() && index_.pins == pins)) {
         return;
     }
     index_.pins = std::move(pins);
@@ -760,6 +796,14 @@ bool HistoryStore::flush(int timeoutMs) {
     }
     return ready_ && !writing_ && !dirty_ && !readOnly_;
 }
+const DocumentSnapshot *HistoryStore::latestSnapshot(const QString &id) const {
+    const auto pending = pending_.constFind(id);
+    if (pending != pending_.cend()) {
+        return &pending.value();
+    }
+    const auto writing = inFlight_.constFind(id);
+    return writing == inFlight_.cend() ? nullptr : &writing.value();
+}
 void HistoryStore::openDocument(QString id, std::function<void(DocumentPtr, QString)> callback) {
     auto *e = entry(id);
     if (!e) {
@@ -771,35 +815,44 @@ void HistoryStore::openDocument(QString id, std::function<void(DocumentPtr, QStr
         return;
     }
     // Unsaved/current edits can be opened without reading a stale disk revision.
-    if (pending_.contains(id) || inFlight_.contains(id)) {
-        const auto s = pending_.contains(id) ? pending_.value(id) : inFlight_.value(id);
-        auto doc = std::make_shared<AnnotationDocument>(s.source, s.marks);
-        remember(doc, id);
+    if (const auto *s = latestSnapshot(id); s && !s->source.isNull()) {
+        auto doc = std::make_shared<AnnotationDocument>(s->source, s->marks);
+        trackDocument(doc, id);
         callback(doc, {});
         return;
     }
+    const auto key = e->document;
     auto *watcher = new QFutureWatcher<OpenResult>(this);
     connect(watcher, &QFutureWatcher<OpenResult>::finished, this,
-            [this, watcher, id, callback = std::move(callback)] {
+            [this, watcher, id, key, callback = std::move(callback)]() mutable {
                 auto result = watcher->result();
                 watcher->deleteLater();
-                if (!result.error.isEmpty() || !entry(id)) {
-                    callback({}, result.error.isEmpty() ? QStringLiteral("历史已被删除。")
-                                                        : result.error);
+                const auto *current = entry(id);
+                if (!current) {
+                    callback({}, QStringLiteral("历史已被删除。"));
                     return;
                 }
-                // Another read may have finished while this worker was decoding.
+                // A concurrent open may have finished, been edited and even
+                // closed while the worker was decoding an older checkpoint.
                 if (auto live = liveDocuments_.value(id).lock()) {
                     callback(live, {});
                     return;
                 }
-                auto doc = std::make_shared<AnnotationDocument>(result.snapshot.source,
-                                                                result.snapshot.marks);
-                remember(doc, id);
+                const auto *latest = latestSnapshot(id);
+                if (current->document != key || (latest && !latest->source.isNull())) {
+                    openDocument(id, std::move(callback));
+                    return;
+                }
+                if (!result.error.isEmpty()) {
+                    callback({}, result.error);
+                    return;
+                }
+                auto doc = std::make_shared<AnnotationDocument>(
+                    result.snapshot.source, latest ? latest->marks : result.snapshot.marks);
+                trackDocument(doc, id);
                 callback(doc, {});
             });
-    watcher->setFuture(
-        QtConcurrent::run([root = root_, key = e->document] { return readImage(root, key); }));
+    watcher->setFuture(QtConcurrent::run([root = root_, key] { return readImage(root, key); }));
 }
 void HistoryStore::preview(QString id, std::function<void(QImage)> callback) {
     auto *e = entry(id);

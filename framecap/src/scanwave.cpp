@@ -50,6 +50,7 @@ ScanWave *ScanWave::reveal(QWidget *host, const QImage &frozen, QPointF origin, 
     return view;
 }
 void ScanWave::source(const QImage &image,QRectF area) {
+    frameElapsed_ = -1;
     area_=area;
     initial_=image;
     if (area.isEmpty() || image.isNull()) return;
@@ -104,6 +105,7 @@ void ScanWave::complete() {
         return;
     }
     mode_=Resolve;
+    frameElapsed_ = -1;
     clock_.restart();
     update();
 }
@@ -111,6 +113,7 @@ double ScanWave::duration() const {
     return mode_==Entrance ? 624. : 470.;
 }
 void ScanWave::showEvent(QShowEvent *) {
+    frameElapsed_ = -1;
     if (clock_.isValid()) timer_.start();
 }
 void ScanWave::hideEvent(QHideEvent *) { timer_.stop(); }
@@ -118,7 +121,10 @@ void ScanWave::advance() {
     if (!enabledMotion() || (mode_!=Waiting && clock_.elapsed()>=duration())) {
         setRunning(false);
         if (mode_==Entrance) deleteLater();
-    } else update();
+    } else {
+        frameElapsed_ = -1;
+        update();
+    }
 }
 void ScanWave::paintEvent(QPaintEvent *) {
     if (wave_.isNull() || soft_.isNull() || sharp_.isNull() || area_.isEmpty() || end_<=0) return;
@@ -126,7 +132,11 @@ void ScanWave::paintEvent(QPaintEvent *) {
     p.setRenderHints(QPainter::Antialiasing|QPainter::SmoothPixmapTransform);
     p.setClipRect(area_);
     const bool opening=mode_!=Waiting;
-    const double elapsed=clock_.elapsed();
+    // The loupe can invalidate small regions several times between clock ticks.
+    // Reuse the same wave and phase for all those paints to avoid visible seams.
+    const bool newFrame = frameElapsed_ < 0;
+    if (newFrame) frameElapsed_ = clock_.elapsed();
+    const double elapsed = frameElapsed_;
     const double u=opening ? std::clamp(elapsed/duration(),0.,1.) : std::fmod(elapsed/1550.,1.);
     const double shortSide=std::min(area_.width(),area_.height());
     const double band=band_>0 ? band_ : std::clamp(shortSide*(opening?.37:.27),28.,360.);
@@ -144,6 +154,22 @@ void ScanWave::paintEvent(QPaintEvent *) {
         p.drawImage(area_,initial_,QRectF(initial_.rect()));
         p.restore();
     }
+    if (newFrame) renderBand(opening, u, band, radius, motion);
+    p.drawImage(area_,wave_);
+    if(opening) {
+        // Fine motes in the wake, seeded by index so pauses never introduce flicker.
+        p.setPen(Qt::NoPen);
+        for(int i=0;i<122;++i) {
+            const double angle=i*2.39996323;
+            const double k=std::fmod(i*.41421356+.03,1.);
+            const double r=radius*(.22+.64*std::sqrt(k));
+            p.setBrush(QColor(40,66,137,int(102*motion*(1-u)*(1-u)*(.35+.65*k))));
+            const double dot=std::clamp(shortSide/1200.,.38,.93)*(.65+k);
+            p.drawEllipse(origin_+QPointF(r*std::cos(angle),r*std::sin(angle)),dot,dot);
+        }
+    }
+}
+void ScanWave::renderBand(bool opening, double u, double band, double radius, double motion) {
     const int w=wave_.width(), h=wave_.height();
     const float sx=area_.width()/w, sy=area_.height()/h;
     const float ox=origin_.x()-area_.left(), oy=origin_.y()-area_.top();
@@ -196,19 +222,6 @@ void ScanWave::paintEvent(QPaintEvent *) {
                          int(qGreen(a)*wa+qGreen(b)*wb+(188-59*violet)*wc),
                          int(qBlue(a)*wa+qBlue(b)*wb+255*wc),
                          int(qAlpha(a)*wa+qAlpha(b)*wb+255*wc));
-        }
-    }
-    p.drawImage(area_,wave_);
-    if(opening) {
-        // Fine motes in the wake, seeded by index so pauses never introduce flicker.
-        p.setPen(Qt::NoPen);
-        for(int i=0;i<122;++i) {
-            const double angle=i*2.39996323;
-            const double k=std::fmod(i*.41421356+.03,1.);
-            const double r=radius*(.22+.64*std::sqrt(k));
-            p.setBrush(QColor(40,66,137,int(102*motion*(1-u)*(1-u)*(.35+.65*k))));
-            const double dot=std::clamp(shortSide/1200.,.38,.93)*(.65+k);
-            p.drawEllipse(origin_+QPointF(r*std::cos(angle),r*std::sin(angle)),dot,dot);
         }
     }
 }

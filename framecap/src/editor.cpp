@@ -23,6 +23,19 @@
 #include <QtMath>
 #include <algorithm>
 
+namespace {
+QPointF fitOffset(const QRectF &r, QSize size) {
+    QPointF offset;
+    if (r.width() <= size.width()) {
+        offset.setX(std::clamp(r.left(), 0.0, size.width() - r.width()) - r.left());
+    }
+    if (r.height() <= size.height()) {
+        offset.setY(std::clamp(r.top(), 0.0, size.height() - r.height()) - r.top());
+    }
+    return offset;
+}
+}
+
 AnnotationCanvas::AnnotationCanvas(QWidget *parent)
     : QWidget(parent), text_(new QPlainTextEdit(this)) {
     setAttribute(Qt::WA_TranslucentBackground);
@@ -66,9 +79,14 @@ void AnnotationCanvas::setDocument(DocumentPtr document) {
     }
     document_ = std::move(document);
     selected_ = -1;
-    dragging_ = false;
+    dragging_ = moving_ = false;
+    movingInk_ = {};
     if (document_) {
         connect(document_.get(), &AnnotationDocument::changed, this, [this] {
+            // A shared document can change during a gesture. Its old index
+            // must never be applied to a different mark on mouse release.
+            dragging_ = moving_ = false;
+            movingInk_ = {};
             selected_ = -1;
             update();
             emit toolChanged();
@@ -110,9 +128,10 @@ void AnnotationCanvas::setTool(MarkTool tool) {
     dragging_ = moving_ = false;
     tool_ = tool;
     selected_ = -1;
-    setCursor(tool == MarkTool::Select ? Qt::ArrowCursor
-              : tool == MarkTool::Text ? Qt::IBeamCursor
-                                       : Qt::CrossCursor);
+    const auto shape = tool == MarkTool::Select ? Qt::ArrowCursor
+                       : tool == MarkTool::Text ? Qt::IBeamCursor
+                                                : Qt::CrossCursor;
+    if (cursor().shape() != shape) setCursor(shape);
     setFocus();
     update();
     emit toolChanged();
@@ -152,19 +171,11 @@ void AnnotationCanvas::styleSelection() {
     update();
 }
 Annotation AnnotationCanvas::fitted(Annotation mark) const {
-    auto r = annotationBounds(mark);
-    const auto size = document_->source().size();
-    QPointF offset;
-    if (r.width() <= size.width()) {
-        offset.setX(std::clamp(r.left(), 0.0, size.width() - r.width()) - r.left());
-    }
-    if (r.height() <= size.height()) {
-        offset.setY(std::clamp(r.top(), 0.0, size.height() - r.height()) - r.top());
-    }
+    const auto offset = fitOffset(annotationBounds(mark), document_->source().size());
     return translated(std::move(mark), offset);
 }
 void AnnotationCanvas::paintEvent(QPaintEvent *) {
-    if (!document_) {
+    if (!document_ || imageRect().isEmpty()) {
         return;
     }
     QPainter p(this);
@@ -178,18 +189,27 @@ void AnnotationCanvas::paintEvent(QPaintEvent *) {
         p.setClipPath(document_->canvasPath());
         const int omitted = dragging_ ? selected_ : textIndex_;
         p.drawImage(0, 0, document_->renderWithoutInk(omitted));
+    } else if (document_->marks().isEmpty() && !document_->rounded()) {
+        // A plain selection already owns the original full-resolution image.
+        p.drawImage(0, 0, document_->source());
     } else {
         p.drawImage(0, 0, document_->render());
     }
-    p.save();
-    p.setClipPath(document_->canvasPath());
     if (dragging_) {
-        p.fillPath(annotationInk(draft_), draft_.color);
+        p.save();
+        p.setClipPath(document_->canvasPath());
+        if (moving_) {
+            p.translate(moveOffset_);
+            p.fillPath(movingInk_, draft_.color);
+        } else {
+            p.fillPath(annotationInk(draft_), draft_.color);
+        }
+        p.restore();
     }
-    p.restore();
     if (selected_ >= 0 && selected_ < document_->marks().size()) {
-        const auto bounds = annotationBounds(dragging_ ? draft_ : document_->marks()[selected_])
-                                .adjusted(-3 / scale, -3 / scale, 3 / scale, 3 / scale);
+        const auto inkBounds = dragging_ && moving_ ? movingBounds_.translated(moveOffset_)
+                                                     : annotationBounds(document_->marks()[selected_]);
+        const auto bounds = inkBounds.adjusted(-3 / scale, -3 / scale, 3 / scale, 3 / scale);
         p.setPen(QPen(QColor(Appearance::Design::annotationBlue), 1 / scale, Qt::DashLine));
         p.setBrush(Qt::NoBrush);
         p.drawRoundedRect(bounds, 3 / scale, 3 / scale);
@@ -215,7 +235,12 @@ void AnnotationCanvas::mousePressEvent(QMouseEvent *e) {
             update();
             return;
         }
-        before_ = draft_ = document_->marks()[selected_];
+        draft_ = document_->marks()[selected_];
+        // Keep a single path for the entire gesture, including long pen
+        // strokes and text. Translate the original points once at commit.
+        movingInk_ = annotationInk(draft_);
+        movingBounds_ = movingInk_.boundingRect();
+        moveOffset_ = {};
         color_ = draft_.color;
         width_ = draft_.width;
         fontSize_ = draft_.fontSize;
@@ -241,16 +266,36 @@ void AnnotationCanvas::mouseMoveEvent(QMouseEvent *e) {
     const auto size = document_->source().size();
     point.setX(std::clamp(point.x(), 0.0, double(size.width())));
     point.setY(std::clamp(point.y(), 0.0, double(size.height())));
+    const auto viewport = imageRect();
+    const auto scale = viewport.width() / size.width();
+    const auto dirty = [&](const QRectF &ink) {
+        return QRectF(viewport.topLeft() + ink.topLeft() * scale, ink.size() * scale)
+            .adjusted(-6, -6, 6, 6).toAlignedRect();
+    };
     if (moving_) {
-        draft_ = fitted(translated(before_, point - start_));
-    } else {
+        auto delta = point - start_;
+        delta += fitOffset(movingBounds_.translated(delta), size);
+        if (delta == moveOffset_) return;
+        const QRect before = dirty(movingBounds_.translated(moveOffset_));
+        moveOffset_ = delta;
+        update(QRegion(before) + dirty(movingBounds_.translated(moveOffset_)));
+    } else if (tool_ == MarkTool::Pen) {
+        const QPointF last = draft_.points.last();
         draft_.b = point;
-        if (tool_ == MarkTool::Pen && draft_.points.size() < 8192 &&
-            QLineF(draft_.points.last(), point).length() >= 0.5) {
-            draft_.points.append(point);
-        }
+        if (draft_.points.size() >= 8192 || QLineF(last, point).length() < 0.5) return;
+        draft_.points.append(point);
+        const double pad = draft_.width;
+        update(dirty(QRectF(last, point).normalized().adjusted(-pad, -pad, pad, pad)));
+    } else {
+        if (draft_.b == point) return;
+        const double pad = tool_ == MarkTool::Arrow ? std::max(12., draft_.width * 4) : draft_.width;
+        const auto area = [&](QPointF tip) {
+            return dirty(QRectF(draft_.a, tip).normalized().adjusted(-pad, -pad, pad, pad));
+        };
+        const QRect before = area(draft_.b);
+        draft_.b = point;
+        update(QRegion(before) + area(point));
     }
-    update();
 }
 void AnnotationCanvas::mouseReleaseEvent(QMouseEvent *e) {
     if (!dragging_ || e->button() != Qt::LeftButton) {
@@ -260,7 +305,8 @@ void AnnotationCanvas::mouseReleaseEvent(QMouseEvent *e) {
     dragging_ = false;
     if (moving_) {
         const int index = selected_;
-        document_->replace(index, draft_);
+        document_->replace(index, translated(draft_, moveOffset_));
+        movingInk_ = {};
         selected_ = index;
     } else if (QLineF(draft_.a, draft_.b).length() > 1 || tool_ == MarkTool::Pen) {
         document_->add(draft_);
@@ -434,6 +480,7 @@ bool AnnotationCanvas::handleKey(QKeyEvent *e) {
     }
     if (Shortcuts::instance().matches("undo", e)) {
         dragging_ = false;
+        update();
         commitText();
         document_->history()->undo();
         return true;
@@ -441,6 +488,7 @@ bool AnnotationCanvas::handleKey(QKeyEvent *e) {
     if ((Shortcuts::instance().matches("redo", e) ||
          Shortcuts::instance().matches("redoAlternate", e))) {
         dragging_ = false;
+        update();
         commitText();
         document_->history()->redo();
         return true;
@@ -486,6 +534,19 @@ void AnnotationCanvas::keyPressEvent(QKeyEvent *e) {
     }
 }
 bool AnnotationCanvas::event(QEvent *e) {
+    // Inspect only real move events here. mouseReleaseEvent also passes the
+    // final point to mouseMoveEvent, with the left button already up.
+    if (dragging_ && (e->type() == QEvent::UngrabMouse || e->type() == QEvent::WindowDeactivate ||
+                      e->type() == QEvent::Hide ||
+                      (e->type() == QEvent::MouseMove &&
+                       !(static_cast<QMouseEvent *>(e)->buttons() & Qt::LeftButton)) ||
+                      (e->type() == QEvent::MouseButtonPress &&
+                       static_cast<QMouseEvent *>(e)->button() == Qt::LeftButton))) {
+        dragging_ = moving_ = false;
+        movingInk_ = {};
+        selected_ = -1;
+        update();
+    }
     if (e->type() == QEvent::KeyPress) {
         auto *key = static_cast<QKeyEvent *>(e);
         if ((key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab) && handleKey(key)) {
@@ -905,7 +966,6 @@ void EditorBar::sync() {
             button->setChecked(active);
         }
     }
-    refreshIcons();
     if (lens_.target != activeIndex) {
         lens_.target = activeIndex;
         if (!isVisible() || Appearance::options().reducedMotion) {

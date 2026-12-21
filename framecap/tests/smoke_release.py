@@ -30,7 +30,7 @@ if '--single' not in sys.argv:
     raise SystemExit(0)
 settings = qa / 'smoke-settings.ini'
 settings.write_text('[General]\nhotkey=Ctrl+Shift+F20\n', encoding='utf-8')
-exe = root / 'outputs/cropo-0.5.9-stageE/Cropo.exe'
+exe = root / 'outputs/cropo-0.5.9.1-stageE/Cropo.exe'
 env = {k:v for k,v in os.environ.items() if not k.upper().startswith(('QT_', 'QML'))}
 windows_root = env.get('SYSTEMROOT', env.get('WINDIR', r'C:\Windows'))
 env['PATH'] = str(exe.parent) + os.pathsep + str(Path(windows_root) / 'System32') + os.pathsep + windows_root

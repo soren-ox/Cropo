@@ -5,10 +5,15 @@
 #include <algorithm>
 namespace Appearance::Detail {
 QImage lensPatch(const QImage &plate,QRectF rect,double radius,double magnify) {
-    if(plate.isNull() || rect.isEmpty())return {};
+    if (plate.isNull() || rect.isEmpty() || !(magnify > 0)) return {};
     const double scale=plate.devicePixelRatio();
     const int w=qRound(rect.width()*scale),h=qRound(rect.height()*scale);
-    if(w<2||h<2||qint64(w)*h>600000)return {};
+    if(w<2||h<2||w>32000||h>32000||qint64(w)*h>600000)return {};
+    if (plate.format() != QImage::Format_ARGB32_Premultiplied &&
+        plate.format() != QImage::Format_RGB32) {
+        return lensPatch(plate.convertToFormat(QImage::Format_ARGB32_Premultiplied),
+                         rect, radius, magnify);
+    }
     const int left=qRound(rect.left()*scale),top=qRound(rect.top()*scale);
     const double r=std::min({w*.5,h*.5,radius*scale});
     const auto key=QString("%1/%2/%3/%4/%5").arg(w).arg(h).arg(qRound(r*4)).arg(qRound(magnify*100)).arg(qRound(scale*100));
@@ -33,18 +38,28 @@ QImage lensPatch(const QImage &plate,QRectF rect,double radius,double magnify) {
         cache.insert(key,field,std::max(1,int(field->size()*sizeof(Sample)/1024)));
     }
     QImage out(w,h,QImage::Format_ARGB32_Premultiplied);
-    const auto sample=[&](int x,int y) {
-        return reinterpret_cast<const QRgb *>(plate.constScanLine(std::clamp(y+top,0,plate.height()-1)))[std::clamp(x+left,0,plate.width()-1)];
+    if (out.isNull()) return {};
+    const auto *bits = plate.constBits();
+    const auto stride = plate.bytesPerLine();
+    const int endX = plate.width() - 1, endY = plate.height() - 1;
+    const auto sample = [&](int x, int y) {
+        const auto *line = bits + stride * std::clamp(y + top, 0, endY);
+        return reinterpret_cast<const QRgb *>(line)[std::clamp(x + left, 0, endX)];
     };
+    auto *dst = reinterpret_cast<QRgb *>(out.bits());
+    const auto *samples = field->constData();
     for(int y=0;y<h;++y){
-        auto *dst=reinterpret_cast<QRgb*>(out.scanLine(y));
         for(int x=0;x<w;++x){
-            const auto &a=field->at(y*w+x);
+            const auto &a = *samples++;
             const auto c=sample(a.x,a.y);
-            if(!a.weight){dst[x]=c;continue;}
+            if(!a.weight){*dst++=c;continue;}
             const auto b=sample(a.mirrorX,a.mirrorY);
-            auto mix=[&](int l,int right){return (l*(256-a.weight)+right*a.weight)>>8;};
-            dst[x]=qRgba(mix(qRed(c),qRed(b)),mix(qGreen(c),qGreen(b)),mix(qBlue(c),qBlue(b)),mix(qAlpha(c),qAlpha(b)));
+            // Independently interpolate pairs of premultiplied colour channels.
+            constexpr unsigned lanes = 0x00ff00ffu;
+            const auto rb = (c & lanes) * (256 - a.weight) + (b & lanes) * a.weight;
+            const auto ag = ((c >> 8) & lanes) * (256 - a.weight) +
+                            ((b >> 8) & lanes) * a.weight;
+            *dst++ = ((rb >> 8) & lanes) | (ag & (lanes << 8));
         }
     }
     out.setDevicePixelRatio(scale);

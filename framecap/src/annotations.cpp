@@ -27,6 +27,7 @@ QPainterPath annotationInk(const Annotation &m) {
     } else if (m.tool == MarkTool::Ellipse) {
         path.addEllipse(QRectF(m.a, m.b).normalized());
     } else if (m.tool == MarkTool::Pen && !m.points.isEmpty()) {
+        path.reserve(m.points.size() + 1);
         path.moveTo(m.points.first());
         for (qsizetype i = 1; i < m.points.size(); ++i) {
             path.lineTo(m.points[i]);
@@ -68,6 +69,7 @@ QRectF annotationBounds(const Annotation &mark) {
     return annotationInk(mark).boundingRect();
 }
 Annotation translated(Annotation mark, QPointF delta) {
+    if (delta.isNull()) return mark;
     mark.a += delta;
     mark.b += delta;
     for (auto &p : mark.points) {
@@ -331,7 +333,7 @@ const QImage &AnnotationDocument::renderWithoutInk(int omitted) const {
     }
     omitted_ = omitted;
     cache_ = replacementBase(source_, marks_).convertToFormat(QImage::Format_ARGB32_Premultiplied);
-    {
+    if (!marks_.isEmpty()) {
         QPainter p(&cache_);
         p.setRenderHint(QPainter::Antialiasing);
         for (int i = 0; i < marks_.size(); ++i) {
@@ -414,8 +416,12 @@ void AnnotationDocument::setRounded(bool value) {
 int AnnotationDocument::hit(QPointF point, double tolerance) const {
     QPainterPathStroker stroke;
     stroke.setWidth(tolerance * 2);
+    const double pad = std::max(1., tolerance * 2);
     for (int i = int(marks_.size()) - 1; i >= 0; --i) {
         const auto path = annotationInk(marks_[i]);
+        // Creating a second stroke around every glyph is expensive. The
+        // control-point bounds conservatively contain the full path.
+        if (!path.controlPointRect().adjusted(-pad, -pad, pad, pad).contains(point)) continue;
         if (path.contains(point) || stroke.createStroke(path).contains(point)) {
             return i;
         }

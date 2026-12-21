@@ -8,7 +8,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <array>
-#include <memory>
+#include <QThreadPool>
+#include <QtConcurrentRun>
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
@@ -78,7 +79,7 @@ void drawOrbit(QPainter &p, const QQuaternion &pose, double lift) {
     p.strokePath(front,QPen(QColor(12,15,19,132),.45,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
 }
 
-constexpr QRect logoArea(184, 10, 252, 274);
+constexpr QRect logoArea(184, 10, 252, 272);
 constexpr QPointF hatOrigin(-68, -143);
 
 // A view pair contains the same geometry and studio lights with the bulbs
@@ -88,16 +89,10 @@ struct CrownView {
     QImage dim;
     std::array<QImage, 7> lit;
     std::array<QPointF, 7> centers{};
-    explicit CrownView(int index) {
+    explicit CrownView(int index, const QJsonArray &list) {
         const auto base = QString(":/resources/winter/crown-%1-").arg(index+6, 2, 10, QChar('0'));
         dim = QImage(base + "0.png").convertToFormat(QImage::Format_ARGB32_Premultiplied);
         const auto bright = QImage(base + "1.png").convertToFormat(QImage::Format_ARGB32_Premultiplied);
-        static const auto positions = [] {
-            QFile file(":/resources/winter/lamps.json");
-            if (!file.open(QIODevice::ReadOnly)) return QJsonObject();
-            return QJsonDocument::fromJson(file.readAll()).object();
-        }();
-        const auto list = positions.value(QString::number(index)).toArray();
         for (int i=0; i<7 && i<list.size(); ++i) {
             auto xy = list[i].toArray();
             if (xy.size()==2) centers[i]={xy[0].toDouble(), xy[1].toDouble()};
@@ -113,19 +108,27 @@ struct CrownView {
             mask.fillRect(lit[i].rect(),falloff);
         }
     }
-    QImage shade(double t, const CrownView &other, double phase) const {
-        if (dim.isNull() || dim.size()!=other.dim.size()) return {};
-        QImage art=dim.copy();
+    void shade(QImage &art, double t, const CrownView &other, double phase) const {
+        if (dim.isNull() || dim.size()!=other.dim.size()) {
+            art = {};
+            return;
+        }
+        if (art.size() != dim.size()) {
+            art = QImage(dim.size(), QImage::Format_ARGB32_Premultiplied);
+            art.setDevicePixelRatio(3);
+        }
+        auto *dst = reinterpret_cast<QRgb *>(art.bits());
+        if (!dst) return;
+        const auto *src = reinterpret_cast<const QRgb *>(dim.constBits());
+        const auto count = qsizetype(dim.width()) * dim.height();
         if (phase>0) {
             const unsigned weight=qRound(phase*256);
-            for(int y=0;y<art.height();++y) {
-                auto *row=reinterpret_cast<QRgb *>(art.scanLine(y));
-                const auto *adjacent=reinterpret_cast<const QRgb *>(other.dim.constScanLine(y));
-                for(int x=0;x<art.width();++x)
-                    row[x]=Optics::mixPixels(row[x],adjacent[x],weight);
-            }
+            const auto *adjacent = reinterpret_cast<const QRgb *>(other.dim.constBits());
+            for (qsizetype i = 0; i < count; ++i)
+                dst[i] = Optics::mixPixels(src[i], adjacent[i], weight);
+        } else {
+            std::copy_n(src, count, dst);
         }
-        art.setDevicePixelRatio(3);
         QPainter p(&art);
         p.setRenderHint(QPainter::Antialiasing);
         p.setPen(Qt::NoPen);
@@ -163,14 +166,56 @@ struct CrownView {
             p.drawEllipse(pos,3.15,3.15);
             p.restore();
         }
-        return art;
     }
 };
-const CrownView &viewFor(int index) {
-    static std::array<std::unique_ptr<CrownView>,13> views;
-    auto &view = views.at(index+6);
-    if (!view) view = std::make_unique<CrownView>(index);
-    return *view;
+
+// First-time PNG decoding must not compete with every paint during a spin.
+// Only the GUI thread accesses the futures. Workers own their images and
+// never reference a widget. Limit decoding to two threads, including startup.
+class CrownViews {
+  public:
+    CrownViews() {
+        QFile file(":/resources/winter/lamps.json");
+        if (file.open(QIODevice::ReadOnly))
+            lamps_ = QJsonDocument::fromJson(file.readAll()).object();
+        loader_.setMaxThreadCount(2);
+        loader_.setExpiryTimeout(1000);
+    }
+    void prime(bool still) {
+        if (still) {
+            request(0);
+        } else {
+            request(4);
+            request(5);
+        }
+    }
+    void warm() {
+        if (warming_) return;
+        warming_ = true;
+        // The opening rotation starts between +4 and +5 and sweeps toward 0.
+        for (int i : {4, 5, 3, 2, 1, 0, -1, -2, -3, -4, -5, -6, 6})
+            request(i);
+    }
+    bool ready(int index) { return request(index).isFinished(); }
+    CrownView get(int index) { return request(index).result(); }
+
+  private:
+    QFuture<CrownView> &request(int index) {
+        auto &future = views_.at(index + 6);
+        if (future.isCanceled()) {
+            const auto list = lamps_.value(QString::number(index)).toArray();
+            future = QtConcurrent::run(&loader_, [index, list] { return CrownView(index, list); });
+        }
+        return future;
+    }
+    QJsonObject lamps_;
+    std::array<QFuture<CrownView>, 13> views_;
+    bool warming_ = false;
+    QThreadPool loader_;
+};
+CrownViews &crowns() {
+    static CrownViews cache;
+    return cache;
 }
 
 // Seed by index, so redraws and display scale changes never reshuffle the snow.
@@ -213,11 +258,14 @@ void snow(QPainter &p, double seconds) {
 } // namespace
 
 CaptureStudy::CaptureStudy(QWidget *parent) : QWidget(parent) {
+    // Decode only the opening pose while the panel builds its controls.
+    // Other views wait until the panel is actually shown.
+    crowns().prime(Appearance::options().reducedMotion);
     setObjectName("captureHero");
     setFixedSize(W, H);
-    setAttribute(Qt::WA_Hover);
     setMouseTracking(true);
-    qApp->installEventFilter(this);
+    installEventFilter(this);
+    if (window() != this) window()->installEventFilter(this);
     // Independent of the high-refresh spring clock. Only rearm from a
     // visible paint, so covered or minimised panels cannot queue frames.
     snowfall_.setParent(this);
@@ -282,7 +330,8 @@ bool CaptureStudy::hitsLogo(QPointF point) const {
 }
 
 void CaptureStudy::aim(QPointF point, bool inside) {
-    const bool hit = inside && hitsLogo(point);
+    // Keep the pressed cursor stable as the rotating silhouette moves under it.
+    const bool hit = pressed_ || (inside && hitsLogo(point));
     const auto cursorShape=dragging_?Qt::ClosedHandCursor:hit?Qt::PointingHandCursor:Qt::ArrowCursor;
     if(cursor().shape()!=cursorShape)setCursor(cursorShape);
     if (Appearance::options().reducedMotion) {
@@ -296,32 +345,45 @@ void CaptureStudy::aim(QPointF point, bool inside) {
         animation_.start();
     }
 }
+void CaptureStudy::cancelGesture() {
+    pressed_ = dragging_ = false;
+    momentum_ = {};
+    aim({}, false);
+    if (isVisible()) animation_.start();
+}
 bool CaptureStudy::eventFilter(QObject *o, QEvent *e) {
-    if (o == window() && e->type() == QEvent::WindowActivate) update();
-    if (o==this && e->type()==QEvent::UngrabMouse && pressed_) {
-        pressed_=dragging_=false;
-        momentum_={};
-        aim({},false);
-        if(isVisible())animation_.start();
+    if (o == this && e->type() == QEvent::Leave && !pressed_) aim({}, false);
+    if (o == this && pressed_ && (e->type() == QEvent::UngrabMouse ||
+                                 (e->type() == QEvent::EnabledChange && !isEnabled()))) {
+        cancelGesture();
     }
-    if (isVisible() && e->type() == QEvent::MouseMove) {
-        if (auto *w = qobject_cast<QWidget *>(o); w && w->window() == window()) {
-            const auto pos = mapFromGlobal(static_cast<QMouseEvent *>(e)->globalPosition());
-            if(pressed_ && !about_) rotateTo(pos);
-            aim(pos, rect().contains(pos.toPoint()));
+    if (o == window() && isVisible()) {
+        if (e->type() == QEvent::WindowActivate) {
+            update();
+        } else if (e->type() == QEvent::WindowDeactivate) {
+            snowfall_.stop();
+            snowStep_.invalidate();
+            cancelGesture();
+        } else if (e->type() == QEvent::Leave && !pressed_) {
+            aim({}, false);
         }
-    } else if (o == window() &&
-               (e->type() == QEvent::Leave || e->type() == QEvent::WindowDeactivate)) {
-        if(e->type()==QEvent::WindowDeactivate){
-            pressed_=dragging_=false; momentum_={};animation_.start();
-        }
-        aim({},false);
     }
     return false;
+}
+void CaptureStudy::mouseMoveEvent(QMouseEvent *e) {
+    if (pressed_ && !(e->buttons() & Qt::LeftButton)) {
+        // Restore the actual hover in one cursor update, without flashing an arrow.
+        pressed_ = dragging_ = false;
+        momentum_ = {};
+        animation_.start();
+    }
+    if (pressed_) rotateTo(e->position());
+    aim(e->position(), rect().contains(e->position().toPoint()));
 }
 void CaptureStudy::showEvent(QShowEvent *e) {
     QWidget::showEvent(e);
     if(!Appearance::options().reducedMotion&&!about_){
+        crowns().warm();
         orientation_=QQuaternion::fromEulerAngles(-12.f,-58.f,-17.f);
         momentum_=QVector3D(50,282,75);
         animation_.start();
@@ -339,7 +401,8 @@ void CaptureStudy::rotateTo(QPointF pos) {
     const auto angle=float(distance*.92);
     orientation_=(QQuaternion::fromAxisAndAngle(axis,angle)*orientation_).normalized();
     momentum_=momentum_*.25f+axis*float(std::min(620.,angle/seconds)*.75);
-    update(logoArea);
+    // Keep every motion delta, but project the contours only at display cadence.
+    animation_.start();
 }
 void CaptureStudy::hideEvent(QHideEvent *e) {
     animation_.stop();
@@ -349,6 +412,7 @@ void CaptureStudy::hideEvent(QHideEvent *e) {
     dock_ = {};
     sourceKey_ = 0;
     pressed_ = false;
+    unsetCursor();
     for (auto *s : {&x_, &y_, &active_, &scale_}) {
         *s = {0, 0, 0};
     }
@@ -370,6 +434,7 @@ void CaptureStudy::mousePressEvent(QMouseEvent *e) {
 }
 void CaptureStudy::mouseReleaseEvent(QMouseEvent *e) {
     if (e->button() == Qt::LeftButton && pressed_) {
+        rotateTo(e->position());
         const bool moved=dragging_ || (e->position()-start_).manhattanLength()>=QApplication::startDragDistance();
         pressed_=dragging_=false;
         if(dragTime_.elapsed()>90)momentum_={};
@@ -383,7 +448,13 @@ void CaptureStudy::mouseReleaseEvent(QMouseEvent *e) {
 }
 
 void CaptureStudy::setAbout(bool open) {
+    if (about_ == open) return;
     about_ = open;
+    cancelGesture();
+    if (open) {
+        snowfall_.stop();
+        snowStep_.invalidate();
+    }
     orientation_=QQuaternion();momentum_={};
     update();
 }
@@ -424,10 +495,18 @@ void CaptureStudy::paintLogo(QPainter &p, const QQuaternion &rotation, double li
     const int lower=int(std::floor(yaw));
     const auto phase=yaw-lower;
     if (yaw!=cachedYaw_ || winterTime_!=cachedWinterTime_) {
-        cachedYaw_=yaw;
-        cachedWinterTime_=winterTime_;
-        const auto &base=viewFor(lower);
-        hat_=base.shade(winterTime_,phase>0 ? viewFor(lower+1) : base,phase);
+        auto &views = crowns();
+        if (!hat_.isNull() && (!views.ready(lower) || (phase > 0 && !views.ready(lower + 1)))) {
+            // Keep the previous view attached to the rotating mark while
+            // workers finish decoding the next pair. Retry on the next tick.
+            animation_.start();
+        } else {
+            cachedYaw_=yaw;
+            cachedWinterTime_=winterTime_;
+            const auto base = views.get(lower);
+            if (phase > 0) base.shade(hat_, winterTime_, views.get(lower + 1), phase);
+            else base.shade(hat_, winterTime_, base, 0);
+        }
     }
     p.save();
     p.scale(1.,.27);
@@ -448,14 +527,10 @@ void CaptureStudy::paintEvent(QPaintEvent *event) {
 
     const QRectF dock(28, dockY, W - 56, dockH);
     const QRectF tools(504, 20, 94, 44);
-    const auto plate = window()->property("liquidPlate").value<QImage>();
-    const auto f = finder();
-    if (sourceKey_!=plate.cacheKey()) {
-        sourceKey_=plate.cacheKey();
-        dock_=Appearance::Detail::lensPatch(plate,dock,dock.height()*.5);
-    }
     auto glass = [&](QRectF box, double radius, const QImage &texture, bool focus = false) {
-        if (!event->region().intersects(box.adjusted(-17, -14, 17, 21).toAlignedRect())) return;
+        // The broadest shadow extends 14 px and is shifted 4 px down.
+        // Keep the snow and spin damage above it, so neither repaints the dock.
+        if (!event->region().intersects(box.adjusted(-14, -10, 14, 18).toAlignedRect())) return;
         if (opt.transparency > 0) {
             p.save();p.setPen(Qt::NoPen);
             QPainterPath outside;
@@ -469,6 +544,7 @@ void CaptureStudy::paintEvent(QPaintEvent *event) {
             }
             p.restore();
         }
+        if (!event->region().intersects(box.toAlignedRect())) return;
         p.save();
         QPainterPath mask;
         mask.addRoundedRect(box, radius, radius);
@@ -482,10 +558,17 @@ void CaptureStudy::paintEvent(QPaintEvent *event) {
                               Appearance::Rim::Window);
         p.restore();
     };
+    if (event->region().intersects(dock.toAlignedRect())) {
+        const auto plate = window()->property("liquidPlate").value<QImage>();
+        if (sourceKey_ != plate.cacheKey()) {
+            sourceKey_ = plate.cacheKey();
+            dock_ = Appearance::Detail::lensPatch(plate, dock, dock.height() * .5);
+        }
+    }
     glass(dock, dock.height() * .5, dock_);
     glass(tools, 22, {});
 
-    if (!about_ && !opt.highContrast) snow(p, winterTime_);
+    if (!about_ && !opt.highContrast && event->rect().top() < 282) snow(p, winterTime_);
     if (!about_ && !opt.highContrast && !opt.reducedMotion && isVisible() &&
         window()->isActiveWindow() && !window()->isMinimized()) {
         if (!snowfall_.isActive()) {
@@ -497,8 +580,9 @@ void CaptureStudy::paintEvent(QPaintEvent *event) {
         snowStep_.invalidate();
     }
 
+    if (!event->region().intersects(logoArea)) return;
     p.save();
-    p.translate(f.center());
+    p.translate(finder().center());
     if (about_) {
         auto font = this->font();
         font.setPixelSize(23);

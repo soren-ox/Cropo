@@ -43,6 +43,12 @@ QPoint mouseMessagePosition() {
     const DWORD position = GetMessagePos();
     return {GET_X_LPARAM(position), GET_Y_LPARAM(position)};
 }
+void keepMoveCursor(HWND pin) {
+    // Windows can skip WM_SETCURSOR while the mouse is captured. Only
+    // intervene if another surface has actually replaced the cursor.
+    const auto move = reinterpret_cast<HCURSOR>(GetClassLongPtrW(pin, GCLP_HCURSOR));
+    if (move && GetCursor() != move) SetCursor(move);
+}
 bool uploadLayer(HWND target, const QImage &pixels, QPoint position, BYTE alpha,
                  QString *error = nullptr) {
     // Only upload local pixels. No desktop DC or screen copy is required.
@@ -205,7 +211,7 @@ class PinWindow::Frame {
             const auto position = face.topLeft() + strips[i].topLeft();
             batch = DeferWindowPos(batch, edges_[i], nullptr, position.x(), position.y(), 0, 0,
                                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE |
-                                       SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+                                       SWP_NOOWNERZORDER | (redraw ? SWP_SHOWWINDOW : 0));
         }
         if (!batch || !EndDeferWindowPos(batch)) {
             return false;
@@ -354,10 +360,7 @@ void PinWindow::edit() {
     if (opacityHint_) {
         opacityHint_->hide();
     }
-    dragging_ = false;
-    if (GetCapture() == window_) {
-        ReleaseCapture();
-    }
+    finishDrag();
     editor_ = new EditorWindow(document_);
     editor_->setWindowFlag(Qt::WindowStaysOnTopHint, topmost_);
     ShowWindow(window_, SW_HIDE);
@@ -441,6 +444,17 @@ bool PinWindow::setZoom(double zoom, QPoint anchor, QString *error) {
         return true;
     }
     const auto before = physicalGeometry();
+    const auto &content = document_->render();
+    if (size == displaySize_ && size == before.size() && content.cacheKey() == displayKey_) {
+        // Wheel limits, restoring the default zoom and tiny images can all
+        // leave the physical surface unchanged. A new revision still repaints.
+        if (zoom_ != zoom) {
+            zoom_ = zoom;
+            updateTitle();
+            emit changed();
+        }
+        return true;
+    }
     QPoint position = before.topLeft();
     if (!displaySize_.isEmpty()) {
         // Derive from the original image, never from a repeatedly rounded HWND.
@@ -448,7 +462,6 @@ bool PinWindow::setZoom(double zoom, QPoint anchor, QString *error) {
         position = anchor - QPoint(qRound(local.x() * size.width() / displaySize_.width()),
                                    qRound(local.y() * size.height() / displaySize_.height()));
     }
-    const auto &content = document_->render();
     auto scaled = content.size() == size
                       ? content
                       : content.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
@@ -460,7 +473,13 @@ bool PinWindow::setZoom(double zoom, QPoint anchor, QString *error) {
     if (!render(scaled, position, error)) {
         return false;
     }
+    if (dragging_) {
+        // A wheel zoom changes the top-left corner around its anchor. Keep
+        // the next captured mouse move from snapping back to the old corner.
+        dragCursor_ -= position - before.topLeft();
+    }
     displayPixels_ = scaled;
+    displayKey_ = content.cacheKey();
     displaySize_ = size;
     zoom_ = zoom;
     updateTitle();
@@ -474,16 +493,17 @@ bool PinWindow::setOpacity(double value, QString *error) {
     }
     value = std::clamp(value, 0.1, 1.0);
     const auto old = opacity_;
+    if (old == value) {
+        return true;
+    }
     opacity_ = value;
-    if (window_ && !displayPixels_.isNull() &&
+    if (window_ && !displayPixels_.isNull() && qRound(old * 255) != qRound(value * 255) &&
         !render(displayPixels_, physicalGeometry().topLeft(), error)) {
         opacity_ = old;
         return false;
     }
     updateTitle();
-    if (old != opacity_) {
-        emit changed();
-    }
+    emit changed();
     return true;
 }
 void PinWindow::adjustOpacity(double steps) {
@@ -569,9 +589,26 @@ void PinWindow::updateTitle() {
     }
 }
 void PinWindow::movePhysical(QPoint position) {
+    // Moving an HWND can generate a second WM_MOUSEMOVE at the same
+    // position. Do not resubmit the owner and all four strips for it.
+    if (physicalGeometry() == QRect(position, displaySize_)) {
+        return;
+    }
     // Always provide the canonical width AND height, including on DPI changes.
     SetWindowPos(window_, nullptr, position.x(), position.y(), displaySize_.width(),
                  displaySize_.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+}
+void PinWindow::finishDrag() {
+    if (!dragging_) {
+        return;
+    }
+    dragging_ = false;
+    if (GetCapture() == window_) {
+        ReleaseCapture(); // WM_CAPTURECHANGED may run synchronously.
+    }
+    if (!closing_ && physicalGeometry().topLeft() != dragOrigin_) {
+        emit changed();
+    }
 }
 void PinWindow::setTopmost(bool enabled) {
     if (!window_) {
@@ -590,10 +627,7 @@ void PinWindow::setInputTransparent(bool enabled) {
     if (!window_) {
         return;
     }
-    dragging_ = false;
-    if (GetCapture() == window_) {
-        ReleaseCapture();
-    }
+    finishDrag();
     const auto style = GetWindowLongPtrW(window_, GWL_EXSTYLE);
     SetLastError(0);
     if (!SetWindowLongPtrW(window_, GWL_EXSTYLE,
@@ -739,6 +773,7 @@ LRESULT CALLBACK PinWindow::windowProc(HWND window, UINT msg, WPARAM w, LPARAM l
     if (msg == WM_NCDESTROY) {
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         self->window_ = nullptr;
+        self->displaySize_ = {};
     }
     return result;
 }
@@ -751,17 +786,34 @@ LRESULT PinWindow::message(UINT msg, WPARAM w, LPARAM l) {
     case WM_DESTROY:
         frame_.reset();
         break;
+    case WM_SHOWWINDOW:
+        if (!w) {
+            finishDrag();
+        }
+        break;
+    case WM_SETCURSOR:
+        if (dragging_ && GetCapture() == window_) {
+            // During capture the hit test may briefly report an edge or
+            // another surface. Keep the pin's move cursor until release.
+            keepMoveCursor(window_);
+            return TRUE;
+        }
+        break;
     case WM_LBUTTONDOWN:
         if (opacityHint_) {
             opacityHint_->hide();
         }
         dragCursor_ = mouseMessagePosition();
         dragOrigin_ = physicalGeometry().topLeft();
-        dragging_ = true;
         SetCapture(window_);
+        dragging_ = GetCapture() == window_;
+        if (dragging_) keepMoveCursor(window_);
         return 0;
     case WM_MOUSEMOVE:
-        if (dragging_ && (w & MK_LBUTTON)) {
+        if (dragging_ && (!(w & MK_LBUTTON) || GetCapture() != window_)) {
+            finishDrag();
+        } else if (dragging_) {
+            keepMoveCursor(window_);
             movePhysical(dragOrigin_ + mouseMessagePosition() - dragCursor_);
         }
         return 0;
@@ -769,14 +821,11 @@ LRESULT PinWindow::message(UINT msg, WPARAM w, LPARAM l) {
         if (dragging_) {
             movePhysical(dragOrigin_ + mouseMessagePosition() - dragCursor_);
         }
-        dragging_ = false;
-        if (GetCapture() == window_) {
-            ReleaseCapture();
-        }
-        emit changed();
+        finishDrag();
         return 0;
+    case WM_CANCELMODE:
     case WM_CAPTURECHANGED:
-        dragging_ = false;
+        finishDrag();
         return 0;
     case WM_DPICHANGED:
         // Product rule: one source pixel at 100% is one desktop physical pixel,
@@ -785,10 +834,7 @@ LRESULT PinWindow::message(UINT msg, WPARAM w, LPARAM l) {
         syncFrame();
         return 0;
     case WM_CONTEXTMENU:
-        dragging_ = false;
-        if (GetCapture() == window_) {
-            ReleaseCapture();
-        }
+        finishDrag();
         contextMenu(l == LPARAM(-1) ? physicalGeometry().center()
                                     : QPoint(GET_X_LPARAM(l), GET_Y_LPARAM(l)));
         return 0;

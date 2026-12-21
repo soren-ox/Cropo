@@ -44,7 +44,7 @@ class CardShadow final : public QObject {
             }
             const double t=std::min(1.,elapsed_ / std::max(.001,.110*opts.motion));
             const BYTE level=BYTE(qRound(255*(1-std::pow(1-t,3.))));
-            if (!upload(fading_,position_,level)) {
+            if (!present(position_,level)) {
                 clear();
                 return;
             }
@@ -60,12 +60,22 @@ class CardShadow final : public QObject {
     double dpr_ = 0;
     bool pending_=false;
     Appearance::FrameTrack fade_;
-    QImage fading_;
+    // The bitmap is identical on every fade tick. Keep one selected DIB
+    // for the duration of the animation and vary only SourceConstantAlpha.
+    HDC fadeDC_ = nullptr;
+    HBITMAP fadeBitmap_ = nullptr;
+    HGDIOBJ oldBitmap_ = nullptr;
+    SIZE bitmapSize_{};
     double elapsed_=0;
     bool animateNext_=false;
     void stopFade(){
         fade_.stop();
-        fading_={};
+        if (oldBitmap_ && oldBitmap_ != HGDI_ERROR) SelectObject(fadeDC_, oldBitmap_);
+        if (fadeDC_) DeleteDC(fadeDC_);
+        if (fadeBitmap_) DeleteObject(fadeBitmap_);
+        fadeDC_ = nullptr;
+        fadeBitmap_ = nullptr;
+        oldBitmap_ = nullptr;
         elapsed_=0;
         animateNext_=false;
     }
@@ -165,7 +175,7 @@ class CardShadow final : public QObject {
         const auto image = Appearance::Detail::cardShadow(face, scale);
         const bool startFade=animateNext_ && !fade_.isActive();
         stopFade();
-        if (image.isNull() || !upload(image, pos, startFade ? 0 : 255)) {
+        if (image.isNull() || !prepare(image) || !present(pos, startFade ? 0 : 255)) {
             clear();
             return;
         }
@@ -174,11 +184,12 @@ class CardShadow final : public QObject {
         position_ = pos;
         ShowWindow(halo_, SW_SHOWNOACTIVATE);
         if(startFade) {
-            fading_=image;
             fade_.start();
+        } else {
+            stopFade();
         }
     }
-    bool upload(const QImage &image, POINT at, BYTE level) {
+    bool prepare(const QImage &image) {
         BITMAPINFO info{};
         auto &b = info.bmiHeader;
         b.biSize = sizeof(b);
@@ -187,30 +198,21 @@ class CardShadow final : public QObject {
         b.biPlanes = 1;
         b.biBitCount = 32;
         b.biCompression = BI_RGB;
-        HDC dc = CreateCompatibleDC(nullptr);
-        if (!dc) {
-            return false;
-        }
+        fadeDC_ = CreateCompatibleDC(nullptr);
+        if (!fadeDC_) return false;
         void *bits = nullptr;
-        HBITMAP dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        bool ok = false;
-        if (dib && bits) {
-            std::memcpy(bits, image.constBits(), image.sizeInBytes());
-            auto old = SelectObject(dc, dib);
-            if (old && old != HGDI_ERROR) {
-                SIZE size{image.width(), image.height()};
-                POINT origin{};
-                BLENDFUNCTION blend{AC_SRC_OVER, 0, level, AC_SRC_ALPHA};
-                ok = UpdateLayeredWindow(halo_, nullptr, &at, &size, dc, &origin, 0, &blend,
-                                         ULW_ALPHA);
-                SelectObject(dc, old);
-            }
-        }
-        if (dib) {
-            DeleteObject(dib);
-        }
-        DeleteDC(dc);
-        return ok;
+        fadeBitmap_ = CreateDIBSection(fadeDC_, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!fadeBitmap_ || !bits) return false;
+        std::memcpy(bits, image.constBits(), image.sizeInBytes());
+        oldBitmap_ = SelectObject(fadeDC_, fadeBitmap_);
+        bitmapSize_ = {image.width(), image.height()};
+        return oldBitmap_ && oldBitmap_ != HGDI_ERROR;
+    }
+    bool present(POINT at, BYTE level) {
+        POINT origin{};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, level, AC_SRC_ALPHA};
+        return fadeDC_ && UpdateLayeredWindow(halo_, nullptr, &at, &bitmapSize_, fadeDC_,
+                                              &origin, 0, &blend, ULW_ALPHA);
     }
 };
 } // namespace

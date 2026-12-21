@@ -1,4 +1,4 @@
-# Cropo 0.5.9 · Liquid Glass 开发版
+# Cropo 0.5.9.1 · Liquid Glass 开发版
 
 Windows 10 / 11 x64 截图、贴图和选区录屏工具。完整解压后双击 `Cropo.exe`，保留同目录的 DLL、插件和整个 `tools/` 目录。录屏使用 `tools/ffmpeg.exe`，离线翻译使用 `tools/translate/`。在原目录内升级可继续使用已有的快捷键、分组和贴图。单独解压的便携包从默认设置开始。
 

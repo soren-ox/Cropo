@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
-    app.setApplicationVersion("0.5.9");
+    app.setApplicationVersion("0.5.9.1");
     QImage fixture(1240, 860, QImage::Format_RGB32);
     fixture.fill(QColor("#ECECEF"));
     {

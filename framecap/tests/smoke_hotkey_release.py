@@ -13,7 +13,7 @@ root = Path(__file__).resolve().parents[2]
 qa = root / 'work/framecap-qa/stageE/portable'
 record = qa / 'packaged-hotkey.json'
 record.unlink(missing_ok=True)
-exe = root / 'outputs/cropo-0.5.9-stageE/Cropo.exe'
+exe = root / 'outputs/cropo-0.5.9.1-stageE/Cropo.exe'
 settings = qa / 'packaged-hotkey.ini'
 settings.write_text('[General]\nhotkey=F2\n', encoding='utf-8')
 env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('QT_', 'QML'))}

@@ -51,6 +51,7 @@ class HintFilter : public QObject {
   protected:
     bool eventFilter(QObject *object, QEvent *event) override {
         if (event->type() == QEvent::ToolTip) {
+            if (QApplication::mouseButtons() != Qt::NoButton) return true;
             auto *target = qobject_cast<QWidget *>(object);
             if (!target || target->toolTip().isEmpty()) {
                 return false;
@@ -75,13 +76,13 @@ class HintFilter : public QObject {
             owner = target;
             return true;
         }
-        auto *widget = qobject_cast<QWidget *>(object);
+        if (!popup || !popup->isVisible()) return false;
+        auto *widget = event->type() == QEvent::Hide ? qobject_cast<QWidget *>(object) : nullptr;
         const bool ownerHidden = event->type() == QEvent::Hide && owner && widget &&
                                  (widget == owner || widget->isAncestorOf(owner));
-        if (popup && popup->isVisible() &&
-            (ownerHidden || (event->type() == QEvent::Leave && object == owner) ||
+        if (ownerHidden || (event->type() == QEvent::Leave && object == owner) ||
              event->type() == QEvent::MouseButtonPress || event->type() == QEvent::KeyPress ||
-             event->type() == QEvent::Wheel || event->type() == QEvent::ApplicationDeactivate)) {
+             event->type() == QEvent::Wheel || event->type() == QEvent::ApplicationDeactivate) {
             popup->hide();
             timer.stop();
         }
