@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Cropo 0.5.9 Winter Preview — Download for Windows</title>
-<meta name="description" content="Capture, annotate and pin screenshots on Windows. Translate English text in place to Simplified Chinese offline. Download the portable Winter Preview or the C++ source.">
+<title>Cropo 0.5.9.1 — Download for Windows</title>
+<meta name="description" content="Capture, annotate and translate screenshots offline. Download Cropo 0.5.9.1 for Windows x64 as an installer or portable ZIP. Source and earlier previews are available.">
 <link rel="icon" href="./cropo.png">
 <style>
 :root{--paper:#ececef;--ink:#121316;--blue:#045dc6;--sub:#52545e;--rule:#cdd0d6;--wrap:1216px;color-scheme:light}
@@ -31,7 +31,8 @@ h1{font-size:clamp(51px,5.95vw,84px);line-height:1.015;font-weight:720;letter-sp
 .cta:hover{transform:translateY(-2px);box-shadow:0 8px 22px #0957ba36,inset 0 2px 3px #ffffff38}
 .cta:active{transform:scale(.97)}
 .meta{margin:15px 0 0;font-size:14px;color:var(--sub)}
-.source{display:inline-block;margin-top:14px;font-size:15px;font-weight:600;text-decoration:none}
+.sources{display:flex;flex-wrap:wrap;gap:7px 20px;margin-top:14px}
+.source{font-size:15px;font-weight:600;text-decoration:none}
 .source:hover,nav a:not(.brand):hover{text-decoration:underline}
 figure{position:relative;min-width:0}
 video{display:block;width:100%;height:auto;aspect-ratio:960/600;border-radius:24px;background:#f6f8fb;cursor:pointer;box-shadow:0 8px 28px #16304912}
@@ -66,7 +67,7 @@ footer span{margin-right:auto}
   .hero{padding:48px 0 40px;text-align:center}
   h1{font-size:clamp(48px,10.5vw,76px)}
   .lede{margin:20px auto 26px;max-width:400px}
-  .actions{justify-content:center}
+  .actions,.sources{justify-content:center}
   figure{width:min(100%,560px);margin:12px auto 0}
   .intro{gap:32px;padding-block:46px}
   .intro p{max-width:55ch}
@@ -79,7 +80,9 @@ footer span{margin-right:auto}
   nav{gap:16px}
   nav a{font-size:14px}
   .hero{padding-top:31px}
-  .cta{font-size:16px}
+  .cta{font-size:16px;padding-inline:20px}
+  .sources{gap:8px 16px}
+  .source{font-size:14px}
   .meta{font-size:13px}
   .play{margin:9px auto 0}
   footer{gap:14px}
@@ -98,45 +101,56 @@ footer span{margin-right:auto}
   <section class="wrap hero" aria-label="Download Cropo">
     <div>
       <h1>Capture it.<br>Keep it close.</h1>
-      <p class="lede">Translate English on a screenshot into Simplified Chinese, edit the words in place and pin the result above your work. Recognition and translation run offline.</p>
+      <p class="lede">Capture a region, write on the image and pin it above your work. Translate English into editable Simplified Chinese directly on the screenshot, all offline.</p>
       <div class="actions">
-        <a class="cta" href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9-winter/Cropo-0.5.9-Winter-Windows-x64.zip">
+        <a class="cta" href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9.1/Cropo-0.5.9.1-Setup-x64.exe">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
-          Download for Windows x64
+          Download installer (x64)
         </a>
       </div>
-      <p class="meta">Windows 10 or 11 · 0.5.9 Winter Preview · 193.3 MiB ZIP</p>
-      <a class="source" href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9-winter/Cropo-0.5.9-Winter-source.zip">Download C++ source (7.6 MiB)</a>
+      <p class="meta">Windows 10 or 11 · 0.5.9.1 Preview · 177.9 MiB EXE</p>
+      <div class="sources">
+        <a class="source" href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9.1/Cropo-0.5.9.1-Windows-x64.zip">Portable ZIP (193.3 MiB)</a>
+        <a class="source" href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9.1/Cropo-0.5.9.1-source.zip">C++ source (7.7 MiB)</a>
+        <a class="source" href="#earlier-versions">Earlier versions</a>
+      </div>
     </div>
     <figure>
       <video id="demo" width="960" height="600" controls playsinline preload="none" poster="./winter-preview.png" src="./Cropo-0.5.9-winter.mp4" aria-label="Silent preview of the rotating winter logo, capture ripple and English text turning into Chinese"></video>
       <button hidden class="play" type="button" aria-controls="demo"><svg width="21" height="21" viewBox="0 0 22 22" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="10" stroke="currentColor" stroke-width="1.5"/><path d="m9 6.7 6.4 4.3L9 15.3z" fill="currentColor"/></svg>Watch the winter demo <span>0:08</span></button>
       <noscript><a href="./Cropo-0.5.9-winter.mp4">Download demo</a></noscript>
-      <figcaption>Rendered in Cropo with a sample page and prepared translations.</figcaption>
+      <figcaption>Rendered in Cropo 0.5.9 with a sample page and prepared translations.</figcaption>
     </figure>
   </section>
   <section class="paper" id="setup">
     <div class="wrap intro">
-      <div><h2>Start with a shortcut.</h2><p>Once Cropo is running, press <strong>Ctrl + Shift + A</strong> to select a region. Press Enter to copy it or Ctrl + T to pin it to your desktop.</p></div>
+      <div><h2>Start with a shortcut.</h2><p>Press <strong>Ctrl + Shift + A</strong> to select a region. Press <strong>T</strong> to type on the screenshot, <strong>Enter</strong> to copy it or <strong>Ctrl + T</strong> to pin it above your work.</p></div>
       <div class="help">
-        <details open><summary>Run the portable app</summary><p>Extract the entire Windows ZIP to a writable folder. Open <strong>Cropo-0.5.9</strong> and double-click <strong>Cropo.exe</strong>. Keep the DLLs, tools, and plug-ins together. The interface is in Chinese.</p></details>
-        <details><summary>What changed in the Winter Preview?</summary><p>Drag the winter logo to rotate it. When the capture ripple starts, you can begin selecting immediately. Press <strong>T</strong> to type directly on the image without a white box. See the <a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9-winter">release notes</a> for all changes.</p></details>
-        <details><summary>Translate or copy text</summary><p>Select English text and click <strong>文/A</strong> to replace it with editable Simplified Chinese. Double-click a line to correct it or press <strong>Ctrl + Z</strong> to undo. The ZIP includes the local translation model and runtime.</p><p>To copy text, press <strong>Ctrl + Shift + O</strong> and select an OCR language. Language options depend on Windows OCR and optional Tesseract. The ZIP includes English, Japanese and Korean Tesseract data. Install the Tesseract engine separately to use it.</p></details>
+        <details open><summary>Install Cropo</summary><p>Run the downloaded Setup EXE. It installs Cropo for your Windows account. The app interface is in Chinese.</p><p>For portable use, extract the entire ZIP to a writable folder. Open <strong>Cropo-0.5.9.1</strong> and run <strong>Cropo.exe</strong>. Keep the DLLs, tools and plug-ins together.</p></details>
+        <details><summary>Update an existing copy</summary><p>Quit Cropo from the system tray and back up the entire <strong>data</strong> folder next to <strong>Cropo.exe</strong>. Run the new Setup and keep the same installation folder. Setup replaces the program files and preserves your shortcuts, history, groups and pins.</p></details>
+        <details><summary>Switch from the portable ZIP</summary><p>Quit Cropo from the tray and back up your <strong>data</strong> folder. In Setup, choose the writable folder that contains your current <strong>Cropo.exe</strong> to keep using the same data.</p><p>If you choose a new folder or extract a fresh portable ZIP, copy your backed-up <strong>data</strong> folder next to the new <strong>Cropo.exe</strong> before launching it.</p></details>
+        <details><summary>What changed in 0.5.9.1?</summary><p>Cropo pauses background sampling while you drag a window to reduce pointer flicker. Resizing a selection or moving a mark redraws only the affected areas. An interrupted drag restores the previous selection.</p><p>Zooming a pin mid-drag keeps it anchored, and moving a pin no longer rebuilds the history list. See the <a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9.1">release notes</a> for details.</p></details>
+        <details><summary>Translate or copy text</summary><p>Select English text and click <strong>文/A</strong> to replace it with editable Simplified Chinese. Double-click a line to correct it or press <strong>Ctrl + Z</strong> to undo. Both Setup and the portable ZIP include the local translation model and runtime.</p><p>To copy text, press <strong>Ctrl + Shift + O</strong> and select an OCR language. Language options depend on Windows OCR and optional Tesseract. Both packages include English, Japanese and Korean Tesseract data. Install the Tesseract engine separately to use it.</p></details>
         <details><summary>Show pin borders and shadows</summary><p>Both effects are <strong>off by default</strong>. In <strong>截图与录屏</strong>, enable <strong>置顶贴图描边与阴影</strong> to show both. This also works from the tray under <strong>截图增强</strong>. The setting applies immediately and persists after a restart. Copies and exports stay clean.</p></details>
-        <details><summary>Keep your history when upgrading</summary><p>Both previews show 0.5.9. Download the ZIP with <strong>Winter</strong> in its name. Quit Cropo from the tray and back up your entire <strong>data</strong> folder. Keep that folder alongside the new Cropo.exe to retain shortcuts, groups and pinned images.</p></details>
-        <details><summary>Build from source</summary><p>Extract the <a href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9-winter/Cropo-0.5.9-Winter-source.zip">application source</a>. The project uses C++20, Qt 6.8.3 and MinGW. Follow the <a href="https://github.com/soren-ox/Cropo/blob/main/framecap/README.md">build guide</a> to prepare the recording backend and translation runtime. See <a href="https://github.com/soren-ox/Cropo/blob/main/framecap/THIRD_PARTY.md">third-party notices</a> for sources and licenses.</p></details>
-        <details><summary>Verify your download</summary><p>Run Get-FileHash in PowerShell on the ZIP you downloaded and compare its SHA-256 value with the matching entry.</p>
-          <p>Windows portable ZIP</p><code>ae4f64eeec970c189c3cfc22091982cf1d54778be9f537b8740f2216b927befc</code>
-          <p>Application source ZIP</p><code>2138f11b22adf5a58038933ee702b33bbef76b2237035da56433f0777462613a</code>
+        <details><summary>Build from source</summary><p>Extract the <a href="https://github.com/soren-ox/Cropo/releases/download/v0.5.9.1/Cropo-0.5.9.1-source.zip">application source</a>. The project uses C++20, Qt 6.8.3 and MinGW. Follow the <a href="https://github.com/soren-ox/Cropo/blob/main/framecap/README.md">build guide</a> to prepare the recording backend and translation runtime. See <a href="https://github.com/soren-ox/Cropo/blob/main/framecap/THIRD_PARTY.md">third-party notices</a> for sources and licenses.</p></details>
+        <details><summary>Verify your download</summary><p>Setup is unsigned. Run Get-FileHash in PowerShell on the downloaded EXE or ZIP and compare its SHA-256 value with the matching entry.</p>
+          <p>Windows x64 Setup EXE</p><code>6d30b8089149af8accd42f71b28238a89bc982cdbf04961946c26a704f3212fc</code>
+          <p>Windows portable ZIP</p><code>dcf96fd40e858df79881bb72e4672e87918acfffe498c8ea2cd28cb6f16cc517</code>
+          <p>Application source ZIP</p><code>9821e46faec8ab2174145ead98c18aa5b9f236588a8b3f7d32bd3cf45ead302e</code>
         </details>
       </div>
     </div>
+    <section class="wrap credits" aria-labelledby="earlier-versions">
+      <h2 id="earlier-versions">Earlier versions</h2>
+      <a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9-winter">0.5.9 Winter Preview</a>
+      <a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9">0.5.9 Liquid Glass Preview</a>
+    </section>
     <section class="wrap credits" aria-labelledby="contributors">
       <h2 id="contributors">Contributors</h2>
       <a href="https://github.com/soren-ox"><img src="https://avatars.githubusercontent.com/u/290888445?v=4&amp;s=80" width="32" height="32" alt="" loading="lazy">@soren-ox</a>
       <a href="https://github.com/xwdeth-prog"><img src="https://avatars.githubusercontent.com/u/342833483?v=4&amp;s=80" width="32" height="32" alt="" loading="lazy">@xwdeth-prog</a>
     </section>
-    <footer class="wrap"><span>Cropo for Windows</span><a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9-winter">Release notes</a><a href="https://github.com/soren-ox/Cropo/issues">Report an issue</a><a href="./Cropo-0.5.9-winter.mp4" download>Winter demo</a><a href="./Cropo-0.5.9-motion.mp4">Original demo</a></footer>
+    <footer class="wrap"><span>Cropo for Windows</span><a href="https://github.com/soren-ox/Cropo/releases/tag/v0.5.9.1">Release notes</a><a href="https://github.com/soren-ox/Cropo/issues">Report an issue</a><a href="./Cropo-0.5.9-winter.mp4" download>Winter demo</a><a href="./Cropo-0.5.9-motion.mp4">Original demo</a></footer>
   </section>
 </main>
 <script>
