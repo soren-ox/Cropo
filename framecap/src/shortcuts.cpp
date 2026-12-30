@@ -25,6 +25,7 @@ const QList<KeyAction> &Shortcuts::actions() {
     static const QList<KeyAction> list = {
         {"capture", QStringLiteral("全局截图 / 停止录屏"), QStringLiteral("全局"), "Ctrl+Shift+A",
          31},
+        {"history", QStringLiteral("打开截图历史"), QStringLiteral("全局"), "Ctrl+Shift+H", 31},
         {"copy", QStringLiteral("复制图片 / 未选区时取色"), QStringLiteral("截图与标注"), "Ctrl+C",
          7},
         {"save", QStringLiteral("保存 PNG"), QStringLiteral("截图与标注"), "Ctrl+S", 3},
@@ -104,6 +105,12 @@ void Shortcuts::load(QSettings &s) {
     }
     keys_["capture"] =
         QKeySequence(s.value("hotkey", "Ctrl+Shift+A").toString(), QKeySequence::PortableText);
+    // Legacy bindings take precedence over the new default, including Shift+Ctrl
+    // combinations that are implicitly reserved by selection movement keys.
+    QString error;
+    if (!keys_.contains("history") && !validate(keys_, &error)) {
+        keys_["history"] = QKeySequence();
+    }
     emit changed();
 }
 bool Shortcuts::validate(const QMap<QString, QKeySequence> &keys, QString *error,
@@ -124,6 +131,9 @@ bool Shortcuts::validate(const QMap<QString, QKeySequence> &keys, QString *error
     };
     for (const auto &a : actions()) {
         const auto k = canonical(keys.value(a.id, key(a.id)));
+        if (a.id == "history" && k.isEmpty()) {
+            continue;
+        }
         if (k.count() != 1 || k[0].key() == Qt::Key_unknown || k[0].key() == 0) {
             *error = QStringLiteral("请为「%1」设置一个有效按键组合。").arg(a.label);
             return reject(a);

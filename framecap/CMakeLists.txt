@@ -1,17 +1,17 @@
 cmake_minimum_required(VERSION 3.24)
-project(Cropo VERSION 0.5.9.1 LANGUAGES CXX RC)
+project(Cropo VERSION 0.5.9.2 LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network Concurrent Test)
 add_library(framecap_core STATIC src/core.cpp src/core.h src/shortcuts.cpp src/shortcuts.h src/selection.cpp src/selection.h src/pins.cpp src/pins.h src/annotations.cpp src/annotations.h src/editor.cpp src/editor.h src/appearance.cpp src/appearance.h src/history.cpp src/history.h src/historywindow.cpp src/historywindow.h src/windowtargets.cpp src/hdr.cpp src/hdr.h src/ocr.cpp src/ocr.h src/recording.cpp src/recording.h)
-file(GLOB WINTER_VIEWS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "resources/winter/crown-*.png")
-qt_add_resources(framecap_core enhancements PREFIX "/" FILES resources/ocr.ps1 resources/translate.py resources/Geist.ttf resources/alpine.png resources/winter/lamps.json ${WINTER_VIEWS})
+qt_add_resources(framecap_core enhancements PREFIX "/" FILES resources/ocr.ps1 resources/translate.py resources/Geist.ttf resources/alpine.png)
 target_sources(framecap_core PRIVATE
     src/appearance_internal.h src/appearance_clock.h src/appearance_clock.cpp
     src/appearance_material.cpp src/appearance_motion.cpp src/appearance_shadow.cpp src/appearance_shadow.h
     src/appearance_menu.cpp src/appearance_buttons.cpp src/liquidcontrols.cpp src/liquidcontrols.h src/appearance_hints.cpp)
 target_sources(framecap_core PRIVATE src/optics.cpp src/optics.h src/control_lens.cpp src/control_lens.h src/capturestudy.cpp src/capturestudy.h
+    src/launchertabs.cpp src/launchertabs.h
     src/recognition.cpp src/translation.cpp src/scanwave.cpp src/scanwave.h src/pixelblend.h)
 target_include_directories(framecap_core PUBLIC src)
 target_link_libraries(framecap_core PUBLIC Qt6::Widgets Qt6::Network Qt6::Concurrent user32 gdi32 dwmapi d3d11 dxgi dxguid)

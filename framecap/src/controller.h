@@ -14,6 +14,7 @@
 #include <QSystemTrayIcon>
 #include <memory>
 
+class LauncherTabs;
 class Controller : public QObject {
     Q_OBJECT
   public:
@@ -37,6 +38,10 @@ class Controller : public QObject {
     void showShortcuts();
     void setStatus(QString message, bool error = false);
     void updateHotkey(const QKeySequence &sequence);
+    bool eventFilter(QObject *object, QEvent *event) override;
+    void setQuickKeyEditing(bool editing);
+    void restoreGlobalShortcuts();
+    void refreshShortcutHints();
     void output(bool save);
     void configureSaveDialog();
     void pinSelection();
@@ -58,12 +63,16 @@ class Controller : public QObject {
     bool restoring_ = true;
     PinManager pins_{this};
     HotkeyService hotkey_;
+    HotkeyService historyHotkey_{nullptr, HotkeyService::Slot::History};
     QSystemTrayIcon tray_;
     SurfaceMenu menu_;
+    bool quickKeyEditing_ = false;
+    QPointer<QKeySequenceEdit> keyEdit_;
     RoundedDialog panel_;
-    QKeySequenceEdit *keyEdit_ = nullptr;
+    LauncherTabs *tabs_ = nullptr;
     QLabel *status_ = nullptr;
     QAction *captureAction_ = nullptr;
+    QAction *historyAction_ = nullptr;
     QAction *recordAction_ = nullptr, *automaticAction_ = nullptr, *hdrAction_ = nullptr;
     QAction *pinFrameAction_ = nullptr;
     QAction *recoverAction_ = nullptr, *closePinsAction_ = nullptr;

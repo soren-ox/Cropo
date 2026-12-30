@@ -3,6 +3,7 @@
 #include <QApplication>
 #include <QAbstractNativeEventFilter>
 #include <QCursor>
+#include <QDynamicPropertyChangeEvent>
 #include <QPointer>
 #include <QMouseEvent>
 #include <algorithm>
@@ -12,6 +13,10 @@
 namespace {
 using Appearance::Detail::EntranceEffect;
 using Appearance::Detail::nativeBackdrop;
+double entranceOpacity(double progress, bool selector) {
+    const double value = std::clamp(progress, 0.08, 1.);
+    return selector ? 1 - (1 - value) * (1 - value) : value;
+}
 class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
   public:
     explicit SurfaceMotion(QObject *parent) : QObject(parent) {
@@ -25,12 +30,19 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
                     it = surfaces_.erase(it);
                     continue;
                 }
-                state.spring.advance(dt, Appearance::Motion::entrance);
-                surface->setWindowOpacity(std::clamp(state.spring.value, 0.08, 1.0));
+                const bool selector = state.effect && state.effect->isSelector();
+                state.spring.advance(dt, selector ? Appearance::Motion::selectOpen
+                                                  : Appearance::Motion::entrance);
+                surface->setWindowOpacity(entranceOpacity(state.spring.value, selector));
                 if (state.effect) {
+                    // Select labels arrive in order. Invalidate their cached
+                    // source only until all rows have reached full opacity.
+                    if (selector && state.effect->progress() < 1) surface->update();
                     state.effect->setProgress(state.spring.value);
                 }
-                if (state.spring.settled() || Appearance::options().reducedMotion) {
+                const auto options = Appearance::options();
+                if (state.spring.settled() || options.reducedMotion ||
+                    (selector && (state.spring.value >= 1 || options.highContrast))) {
                     finish(surface, state);
                     it = surfaces_.erase(it);
                 } else {
@@ -54,16 +66,9 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
     bool nativeEventFilter(const QByteArray &, void *message, qintptr *) override {
         const auto *msg = static_cast<MSG *>(message);
         if (msg->message == WM_ENTERSIZEMOVE || msg->message == WM_EXITSIZEMOVE) {
-            // Windows owns a nested message loop during startSystemMove().
-            // Sampling the desktop inside it repeatedly changes capture affinity.
             auto *w = QWidget::find(WId(msg->hwnd));
             if (w && w->property("nativeSurface").toBool()) {
-                const bool moving = msg->message == WM_ENTERSIZEMOVE;
-                w->setProperty("movingGlass", moving);
-                auto *clock = w->findChild<QTimer *>("cardRefresh", Qt::FindDirectChildrenOnly);
-                if (clock && moving) clock->stop();
-                if (clock && !moving && w->isVisible() && Appearance::options().transparency > 0)
-                    clock->start(0);
+                Appearance::Detail::setMovingGlass(w, msg->message == WM_ENTERSIZEMOVE);
             }
         }
         if (msg->message == WM_SETTINGCHANGE || msg->message == WM_THEMECHANGED ||
@@ -84,6 +89,21 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
         // Installed only on registered surfaces, never on the global event queue.
         auto *w = qobject_cast<QWidget *>(object);
         if (!w) return false;
+        if (event->type() == QEvent::DynamicPropertyChange &&
+            static_cast<QDynamicPropertyChangeEvent *>(event)->propertyName() == "smokedGlass") {
+            // Retint the last refracted frame immediately. Reject any plate
+            // still being composed with the old tint, keeping the live tile.
+            w->setProperty("patchEpoch", w->property("patchEpoch").toUInt() + 1);
+            w->setProperty("liquidPlate", QVariant());
+            w->update();
+        }
+        if ((event->type() == QEvent::MouseMove || event->type() == QEvent::Enter ||
+             event->type() == QEvent::Leave) && !w->property("movingGlass").toBool() &&
+            w->property("gpuEdge").toBool() && !Appearance::options().reducedMotion) {
+            // Wake an idle specular highlight without restarting a pending frame.
+            auto *clock = w->findChild<QTimer *>("cardRefresh", Qt::FindDirectChildrenOnly);
+            if (clock && clock->isActive() && clock->remainingTime() > 12) clock->start(8);
+        }
         if (event->type() == QEvent::Show || event->type() == QEvent::Resize ||
             event->type() == QEvent::WinIdChange ||
             event->type() == QEvent::DevicePixelRatioChange) {
@@ -94,7 +114,7 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
         } else if (event->type() == QEvent::Hide ||
                    ((event->type() == QEvent::Move || event->type() == QEvent::Resize ||
                      event->type() == QEvent::DevicePixelRatioChange) &&
-                    w->property("liquidGeometry").isValid() &&
+                    (w->property("liquidGeometry").isValid() || w->property("movingGlass").toBool()) &&
                     (w->geometry() != w->property("liquidGeometry").toRect() ||
                      event->type() == QEvent::DevicePixelRatioChange))) {
             auto *clock = w->findChild<QTimer *>("cardRefresh", Qt::FindDirectChildrenOnly);
@@ -105,20 +125,29 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
                     clock->stop();
                 }
             } else if (w->isVisible() && Appearance::options().transparency > 0) {
-                // During a system drag transmit the live desktop immediately.
-                // A frozen texture would otherwise move with the card until release.
-                // Invalidate once, not on every move in the native resize loop.
-                if (w->property("glassFingerprint").isValid()) {
-                    w->setProperty("glassFingerprint", QVariant());
-                    w->setProperty("liquidEdge", QVariant());
-                    w->setProperty("liquidPlate", QVariant());
+                const bool moving = w->property("movingGlass").toBool();
+                // Coalesce input bursts. A move can only bring the deadline
+                // forward, never push an already scheduled frame back.
+                if (moving && event->type() == QEvent::Move) {
+                    const auto last = w->property("dragFrameTime").value<QElapsedTimer>();
+                    const auto delta = w->pos() - w->property("liquidGeometry").toRect().topLeft();
+                    const bool jump = delta.manhattanLength() > Appearance::Detail::dragMargin;
+                    constexpr int minFrameMs = 9;
+                    const int due = !last.isValid() || jump ? 0
+                        : std::max(0, minFrameMs - int(last.elapsed()));
+                    // An expired Windows timer may still be waiting behind
+                    // input. Post an immediate tick once for a large reversal.
+                    if (!clock->isActive() || clock->remainingTime() > due ||
+                        (!due && clock->interval() != 0)) clock->start(due);
+                } else {
+                    Appearance::Detail::releasePatch(w);
                     w->update();
+                    clock->start(moving ? 0 : 24);
                 }
-                // Coalesce programmatic moves as well. Native drags resume at WM_EXITSIZEMOVE.
-                if (!w->property("movingGlass").toBool()) clock->start(24);
             }
         }
-        if (event->type() == QEvent::Show && !Appearance::options().reducedMotion) {
+        if (event->type() == QEvent::Show && !Appearance::options().reducedMotion &&
+            !(Appearance::options().highContrast && w->objectName() == "comboOptions")) {
             auto it = surfaces_.find(w);
             if (it == surfaces_.end()) {
                 QPointF origin(0.5, 0.5);
@@ -139,7 +168,7 @@ class SurfaceMotion : public QObject, public QAbstractNativeEventFilter {
             auto &state = it.value();
             w->setGraphicsEffect(state.effect);
             state.effect->setProgress(state.spring.value);
-            w->setWindowOpacity(state.spring.value);
+            w->setWindowOpacity(entranceOpacity(state.spring.value, state.effect->isSelector()));
             w->setProperty("entranceAnimating", true);
             if (!timer_.isActive()) {
                 timer_.start();

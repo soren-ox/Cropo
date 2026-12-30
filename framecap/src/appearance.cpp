@@ -71,16 +71,18 @@ QString Appearance::styleSheet() {
                "QWidget{color:%2;font-family:'Geist','Microsoft YaHei UI';font-size:13px;}"
                "QLabel{background:transparent;border:0;}"
                "QWidget#alpinePanel "
-               "QPushButton#brand{font-size:23px;font-weight:700;padding:0;color:%2;}"
+               "QPushButton#brand{font-size:23px;font-weight:700;padding:0;}"
                "QLabel[look=hero]{font-size:31px;font-weight:700;color:%2;}"
                "QLabel[look=title]{font-size:22px;font-weight:700;color:%2;}"
                "QLabel[look=section]{font-size:14px;font-weight:700;color:%2;}"
                "QLabel[look=secondaryText]{font-size:12px;color:%3;}"
-               "QWidget#alpinePanel QLineEdit{background:rgba(60,60,68,16);border:0;"
-               "border-radius:12px;font:600 13px 'Geist';color:%2;padding:0 5px;}"
-               "QWidget#alpinePanel QLineEdit:focus{background:#cde6ff;}"
+               "QWidget#alpinePanel QLineEdit{background:rgba(20,20,28,19);border:0;"
+               "border-radius:14px;font:600 13px 'Geist';color:%2;padding:0 5px;}"
+               "QWidget#alpinePanel QLineEdit:focus{background:rgba(0,110,245,42);}"
+               "QWidget#alpinePanel[smokedGlass=true] QLineEdit{background:rgba(10,10,14,105);"
+               "color:#f5f5f7;}"
+               "QWidget#alpinePanel[smokedGlass=true] QLineEdit:focus{background:#184a75;}"
                "QWidget#alpinePanel QPushButton{font-size:14px;font-weight:500;}"
-               "QWidget#alpinePanel QPushButton#capture{font-size:16px;font-weight:600;}"
                "QWidget#alpinePanel QPushButton#customizeShortcuts{font-size:13px;font-weight:400;}"
                "QComboBox QAbstractItemView::item{min-height:30px;padding:2px 9px;}"
                "QFrame#optionsGroup{background:%17;border:1px solid "
@@ -294,6 +296,21 @@ QIcon Appearance::icon(const QString &name, QColor color) {
         p.drawLine(5, 15, 19, 15);
         p.drawLine(19, 15, 16, 11);
         p.drawLine(12, 15, 12, 22);
+    } else if (name == "moon") {
+        QPainterPath moon;
+        moon.moveTo(10, 3);
+        moon.cubicTo(5.9, 3.9, 3, 7.5, 3, 12);
+        moon.cubicTo(3, 17, 7, 21, 12, 21);
+        moon.cubicTo(16.5, 21, 20.1, 18.1, 21, 14);
+        moon.cubicTo(13.5, 16.6, 7.4, 10.5, 10, 3);
+        p.drawPath(moon);
+    } else if (name == "sun") {
+        p.translate(12, 12);
+        p.drawEllipse(QPointF(), 4.4, 4.4);
+        for (int i = 0; i < 8; ++i) {
+            p.drawLine(QPointF(0, -7.4), QPointF(0, -10));
+            p.rotate(45);
+        }
     } else if (name == "close") {
         p.drawLine(6, 6, 18, 18);
         p.drawLine(18, 6, 6, 18);
@@ -314,9 +331,21 @@ QIcon Appearance::icon(const QString &name, QColor color) {
         p.setPen(Qt::NoPen);
         p.drawEllipse(QRectF(9, 9, 6, 6));
     } else if (name == "history") {
-        p.drawArc(QRectF(4, 4, 16, 16), -120 * 16, 300 * 16);
-        p.drawLines(QList<QLineF>{QLineF(4, 4, 4, 10), QLineF(4, 10, 10, 10), QLineF(12, 8, 12, 12),
-                                  QLineF(12, 12, 15, 14)});
+        // A stack of captures. Leave the gaps transparent over a moving lens.
+        p.drawLine(QPointF(6, 3.5), QPointF(18, 3.5));
+        p.drawRoundedRect(QRectF(2.75, 6.75, 18.5, 14), 3.5, 3.5);
+        QPainterPath ridge;
+        ridge.moveTo(3.25, 18.1);
+        ridge.lineTo(6.5, 15);
+        ridge.quadTo(7.5, 14, 8.6, 15);
+        ridge.lineTo(10, 16.25);
+        ridge.lineTo(14.1, 12.2);
+        ridge.quadTo(15.4, 10.9, 16.75, 12.2);
+        ridge.lineTo(21, 16.5);
+        p.drawPath(ridge);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawEllipse(QPointF(8, 11), 1.35, 1.35);
     } else if (name == "keyboard") {
         p.drawRoundedRect(QRectF(3, 6, 18, 12), 2, 2);
         p.drawPoints(QList<QPoint>{QPoint(7, 10), QPoint(12, 10), QPoint(17, 10)});

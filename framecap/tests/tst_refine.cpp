@@ -2,6 +2,7 @@
 #include "shortcuts.h"
 #include <QtTest>
 #include <QTemporaryDir>
+#include <QScopeGuard>
 #include <QPlainTextEdit>
 #include <QDir>
 #include <dwmapi.h>
@@ -244,12 +245,268 @@ class RefineTests : public QObject {
         QVERIFY(!old.readOnly());
         QCOMPARE(old.index().pins.first().opacity, 1.0);
     }
+    void historyShortcutMigrationAndDisable() {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        auto &shortcuts = Shortcuts::instance();
+        shortcuts.load(settings);
+        QCOMPARE(shortcuts.key("history"), QKeySequence("Ctrl+Shift+H"));
+        QString error, bad;
+        QVERIFY(!shortcuts.validate({{"history", shortcuts.key("capture")}}, &error, &bad));
+        QCOMPARE(bad, QString("history"));
+        settings.setValue("hotkey", "Ctrl+Shift+H");
+        shortcuts.load(settings);
+        QCOMPARE(shortcuts.key("capture"), QKeySequence("Ctrl+Shift+H"));
+        QVERIFY(shortcuts.key("history").isEmpty());
+        QVERIFY(shortcuts.validate({}, &error));
+        settings.setValue("hotkey", "F1");
+        settings.setValue("shortcuts/left", "H");
+        shortcuts.load(settings);
+        QVERIFY(shortcuts.key("history").isEmpty());
+        QCOMPARE(shortcuts.key("left"), QKeySequence("H"));
+        settings.remove("shortcuts/left");
+        settings.setValue("shortcuts/history", "");
+        shortcuts.load(settings);
+        QVERIFY(shortcuts.key("history").isEmpty());
+        QCOMPARE(shortcuts.key("capture"), QKeySequence("F1"));
+        QVERIFY(shortcuts.validate({}, &error));
+    }
+    void launcherThemeRoundTrip() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("settings.ini");
+        QSettings settings(path, QSettings::IniFormat);
+        settings.setValue("hotkey", "Ctrl+Shift+F23");
+        settings.setValue("shortcuts/history", "Ctrl+Shift+F22");
+        settings.setValue("glass/motion", 0);
+        settings.setValue("glass/transparency", 88);
+        settings.sync();
+
+        const auto previousMode = qApp->property("fixtureWithoutDesktop");
+        const auto previousImage = qApp->property("fixtureBackdrop");
+        const auto restore = qScopeGuard([&] {
+            qApp->setProperty("fixtureBackdrop", previousImage);
+            qApp->setProperty("fixtureWithoutDesktop", previousMode);
+        });
+        QImage blue(620, 430, QImage::Format_RGB32);
+        blue.fill(QColor("#5096e0"));
+        qApp->setProperty("fixtureWithoutDesktop", true);
+        qApp->setProperty("fixtureBackdrop", blue);
+
+        // A new controller must pick up the dark choice from the first run.
+        // Keep the backdrop identical so invalidating only on a source change fails.
+        for (bool startsDark : {false, true}) {
+            Controller controller(path);
+            QWidget *panel = nullptr, *history = nullptr;
+            for (auto *w : QApplication::topLevelWidgets()) {
+                if (w->objectName() == "alpinePanel") panel = w;
+                if (w->objectName() == "historyWindow") history = w;
+            }
+            QVERIFY(panel && history);
+            panel->setAttribute(Qt::WA_DontShowOnScreen);
+            history->setAttribute(Qt::WA_DontShowOnScreen);
+            panel->show();
+            auto *toggle = panel->findChild<QToolButton *>("togglePanelTheme");
+            auto *tabs = panel->findChild<QWidget *>("launcherTabs");
+            QVERIFY(toggle && toggle->isVisible() && toggle->isEnabled() && tabs);
+            auto *open = tabs->findChild<QPushButton *>("panelHistory");
+            QVERIFY(open && open->isEnabled());
+            const auto tabRect = tabs->geometry();
+            const auto matches = [panel](bool dark) {
+                panel->grab(); // Paint the hidden widget tree synchronously.
+                const auto plate = panel->property("liquidPlate").value<QImage>();
+                if (plate.isNull() || panel->property("smokedGlass").toBool() != dark) return false;
+                const auto c = plate.pixelColor(plate.rect().center());
+                if (Appearance::options().transparency > 0 && c.blue() <= c.red() + 20)
+                    return false;
+                return c.alpha() > 200 && (dark ? c.lightness() < 115 : c.lightness() > 145);
+            };
+            QTRY_VERIFY_WITH_TIMEOUT(matches(startsDark), 1000);
+            toggle->click();
+            QTRY_VERIFY_WITH_TIMEOUT(matches(!startsDark), 1000);
+            if (!startsDark) {
+                toggle->click();
+                QTRY_VERIFY_WITH_TIMEOUT(matches(false), 1000);
+                toggle->click();
+                QTRY_VERIFY_WITH_TIMEOUT(matches(true), 1000);
+            }
+            settings.sync();
+            QCOMPARE(settings.value("glass/darkPanel").toBool(), !startsDark);
+            panel->hide();
+            panel->show();
+            QTRY_VERIFY_WITH_TIMEOUT(matches(!startsDark), 1000);
+            QCOMPARE(tabs->geometry(), tabRect);
+            for (const auto *id : {"capture", "recordRegion", "pastePin", "panelHistory"}) {
+                auto *button = tabs->findChild<QPushButton *>(id);
+                QVERIFY(button && button->isVisible() && button->isEnabled());
+            }
+            QVERIFY(!history->isVisible());
+            open->click();
+            QTRY_VERIFY(history->isVisible());
+            history->hide();
+            panel->hide();
+            QCOMPARE(settings.value("hotkey").toString(), QString("Ctrl+Shift+F23"));
+            QCOMPARE(settings.value("shortcuts/history").toString(), QString("Ctrl+Shift+F22"));
+            QCOMPARE(settings.value("glass/transparency").toInt(), 88);
+            QCOMPARE(settings.value("glass/motion").toInt(), 0);
+        }
+    }
+    void quickCaptureEditorSuspendsBothKeysAndPreservesDraft() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("settings.ini");
+        QSettings settings(path, QSettings::IniFormat);
+        settings.setValue("hotkey", "Ctrl+Shift+F23");
+        settings.setValue("shortcuts/history", "Ctrl+Shift+F22");
+        settings.sync();
+        Controller controller(path);
+        QWidget *panel = nullptr;
+        for (auto *widget : QApplication::topLevelWidgets()) {
+            if (widget->objectName() == "alpinePanel") {
+                panel = widget;
+                break;
+            }
+        }
+        QVERIFY(panel);
+        auto *field = panel->findChild<QKeySequenceEdit *>();
+        auto *apply = panel->findChild<QPushButton *>("applyCaptureKey");
+        auto *other = panel->findChild<QPushButton *>("customizeShortcuts");
+        QVERIFY(field && apply && other);
+        auto available = [](UINT vk) {
+            if (!RegisterHotKey(nullptr, 0x6a10, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, vk)) {
+                return false;
+            }
+            UnregisterHotKey(nullptr, 0x6a10);
+            return true;
+        };
+        // Simulate activation inside Qt without taking desktop focus.
+        panel->setAttribute(Qt::WA_DontShowOnScreen);
+        auto activate = [](QWidget *target) {
+            QT_WARNING_PUSH
+            QT_WARNING_DISABLE_DEPRECATED
+            QApplication::setActiveWindow(target);
+            QT_WARNING_POP
+        };
+        auto focusEditor = [&] {
+            panel->show();
+            activate(panel);
+            field->setFocus(Qt::MouseFocusReason);
+        };
+        QVERIFY(!available(VK_F22) && !available(VK_F23));
+        focusEditor();
+        QVERIFY(field->hasFocus());
+        QVERIFY(available(VK_F22) && available(VK_F23));
+        QTest::keyClick(field, Qt::Key_F22, Qt::ControlModifier | Qt::ShiftModifier);
+        other->setFocus(Qt::TabFocusReason);
+        QVERIFY(!available(VK_F22) && !available(VK_F23));
+        QCOMPARE(field->keySequence(), QKeySequence("Ctrl+Shift+F22"));
+        QVERIFY(apply->isVisible());
+        apply->click();
+        QCOMPARE(field->keySequence(), QKeySequence("Ctrl+Shift+F23"));
+        QCOMPARE(settings.value("hotkey").toString(), QString("Ctrl+Shift+F23"));
+        focusEditor();
+        field->setKeySequence(QKeySequence("Ctrl+Shift+F21"));
+        activate(nullptr);
+        QVERIFY(!available(VK_F22) && !available(VK_F23));
+        QCOMPARE(field->keySequence(), QKeySequence("Ctrl+Shift+F21"));
+        focusEditor();
+        QVERIFY(available(VK_F22) && available(VK_F23));
+        panel->hide();
+        QVERIFY(!available(VK_F22) && !available(VK_F23));
+        focusEditor();
+        QCOMPARE(field->keySequence(), QKeySequence("Ctrl+Shift+F21"));
+        apply->click();
+        QVERIFY(available(VK_F23) && !available(VK_F22) && !available(VK_F21));
+        QCOMPARE(settings.value("hotkey").toString(), QString("Ctrl+Shift+F21"));
+        focusEditor();
+        QVERIFY(available(VK_F22) && available(VK_F21));
+        delete field;
+        QVERIFY(!available(VK_F22) && !available(VK_F21));
+    }
+    void historyHotkeyDispatchAndRollback() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("settings.ini");
+        QSettings settings(path, QSettings::IniFormat);
+        settings.setValue("hotkey", "Ctrl+Shift+F23");
+        settings.setValue("shortcuts/history", "Ctrl+Shift+F22");
+        settings.sync();
+        Controller controller(path);
+        auto window = [](const QString &id) -> QWidget * {
+            for (auto *widget : QApplication::topLevelWidgets()) {
+                if (widget->objectName() == id) {
+                    return widget;
+                }
+            }
+            return nullptr;
+        };
+        auto available = [](UINT vk) {
+            if (!RegisterHotKey(nullptr, 0x6a10, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, vk)) {
+                return false;
+            }
+            UnregisterHotKey(nullptr, 0x6a10);
+            return true;
+        };
+        auto *panel = window("alpinePanel");
+        auto *history = window("historyWindow");
+        auto *menu = window("trayMenu");
+        QVERIFY(panel && history && menu);
+        auto *open = panel->findChild<QPushButton *>("customizeShortcuts");
+        auto *tab = panel->findChild<QWidget *>("panelHistory");
+        auto *action = menu->findChild<QAction *>("showHistory");
+        QVERIFY(open && tab && action);
+        QVERIFY(!available(VK_F22) && !available(VK_F23));
+        QVERIFY(tab->toolTip().contains("F22") && action->text().contains("F22"));
+        // Exercise the Windows event dispatcher on this thread only, without SendInput.
+        QVERIFY(!history->isVisible());
+        QVERIFY(PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY,
+                                   WPARAM(HotkeyService::Slot::History),
+                                   MAKELPARAM(MOD_CONTROL | MOD_SHIFT, VK_F22)));
+        QTRY_VERIFY(history->isVisible());
+        QVERIFY(!controller.findChild<SelectionSession *>());
+        history->hide();
+        open->click();
+        auto *dialog = window("shortcutSettings");
+        QVERIFY(dialog);
+        QVERIFY(available(VK_F22) && available(VK_F23));
+        auto *field = dialog->findChild<QKeySequenceEdit *>("binding_history");
+        auto *apply = dialog->findChild<QPushButton *>("capture");
+        QVERIFY(field && field->isClearButtonEnabled() && apply);
+        QVERIFY(RegisterHotKey(nullptr, 0x6a11, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F21));
+        const auto release = qScopeGuard([] { UnregisterHotKey(nullptr, 0x6a11); });
+        field->setKeySequence(QKeySequence("Ctrl+Shift+F21"));
+        apply->click();
+        QVERIFY(dialog->isVisible());
+        QVERIFY(available(VK_F23));
+        QCOMPARE(settings.value("shortcuts/history").toString(), QString("Ctrl+Shift+F22"));
+        dialog->close();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(!available(VK_F22) && !available(VK_F23));
+        open->click();
+        dialog = window("shortcutSettings");
+        QVERIFY(dialog);
+        dialog->findChild<QKeySequenceEdit *>("binding_history")
+            ->setKeySequence(QKeySequence("Ctrl+Shift+F20"));
+        dialog->findChild<QPushButton *>("capture")->click();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(available(VK_F22) && !available(VK_F20) && !available(VK_F23));
+        QCOMPARE(settings.value("shortcuts/history").toString(), QString("Ctrl+Shift+F20"));
+        QVERIFY(tab->toolTip().contains("F20") && action->text().contains("F20"));
+        open->click();
+        dialog = window("shortcutSettings");
+        QVERIFY(dialog);
+        dialog->findChild<QKeySequenceEdit *>("binding_history")->clear();
+        dialog->findChild<QPushButton *>("capture")->click();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(available(VK_F20) && !available(VK_F23));
+        QVERIFY(settings.value("shortcuts/history").toString().isEmpty());
+        QVERIFY(!tab->toolTip().contains("F20") && !action->text().contains("F20"));
+    }
     void shortcutSettingsRebindTwiceAndShowEvidence() {
         QTemporaryDir d;
         const auto path = d.filePath("settings.ini");
         {
             QSettings s(path, QSettings::IniFormat);
             s.setValue("hotkey", "Ctrl+Shift+F23");
+            s.setValue("shortcuts/history", "Ctrl+Shift+F22");
         }
         Controller controller(path);
         QWidget *panel = nullptr;

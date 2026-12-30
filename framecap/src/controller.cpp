@@ -2,6 +2,7 @@
 #include "shortcuts.h"
 #include "controller.h"
 #include "capturestudy.h"
+#include "launchertabs.h"
 #include "dialog_origin.h"
 #include "lensrail.h"
 #include "hdr.h"
@@ -244,9 +245,9 @@ Controller::Controller(QString path, QObject *p)
         tray_.showMessage(QStringLiteral("贴图"), error, QSystemTrayIcon::Warning);
     });
     menu_.addSeparator();
-    auto *historyAction = menu_.addAction(
+    historyAction_ = menu_.addAction(
         Appearance::icon("history"), QStringLiteral("历史与分组…"), this, &Controller::showHistory);
-    historyAction->setObjectName("showHistory");
+    historyAction_->setObjectName("showHistory");
     menu_.addAction(applicationIcon(), QStringLiteral("打开 Cropo…"), this, &Controller::showPanel)
         ->setProperty("brandIcon", true);
     menu_.addAction(Appearance::icon("keyboard"), QStringLiteral("自定义快捷键…"), this,
@@ -293,8 +294,8 @@ Controller::Controller(QString path, QObject *p)
                 }
             });
     connect(&hotkey_, &HotkeyService::activated, this, &Controller::capture);
-    updateHotkey(QKeySequence(settings_.value("hotkey", "Ctrl+Shift+A").toString(),
-                              QKeySequence::PortableText));
+    connect(&historyHotkey_, &HotkeyService::activated, this, &Controller::showHistory);
+    restoreGlobalShortcuts();
     tray_.show();
     const auto watchScreen = [this](QScreen *screen) {
         connect(screen, &QScreen::geometryChanged, this, [this] { monitorChanged(); });
@@ -310,6 +311,10 @@ Controller::Controller(QString path, QObject *p)
     connect(qApp, &QGuiApplication::screenRemoved, this, [this] { monitorChanged(); });
 }
 Controller::~Controller() {
+    if (keyEdit_) {
+        keyEdit_->removeEventFilter(this);
+        keyEdit_->disconnect(this);
+    }
     delete preferencesWindow_.data();
     if (shortcutWindow_) {
         delete shortcutWindow_;
@@ -383,6 +388,7 @@ void Controller::showHistory() {
     if (state_ != Idle || quitting_) {
         return;
     }
+    tabs_->select(LauncherTabs::History);
     historyWindow_.setProperty("growthSource", Appearance::growthSource(sender()));
     historyWindow_.show();
     historyWindow_.raise();
@@ -409,6 +415,7 @@ void Controller::buildPanel() {
     panel_.setWindowTitle(QStringLiteral("Cropo"));
     panel_.setWindowIcon(applicationIcon());
     panel_.setObjectName("alpinePanel");
+    panel_.setProperty("smokedGlass", settings_.value("glass/darkPanel", false).toBool());
     panel_.setFixedSize(CaptureStudy::W, CaptureStudy::H);
     Appearance::polish(&panel_);
     auto *scene = new CaptureStudy(&panel_);
@@ -425,51 +432,26 @@ void Controller::buildPanel() {
     brand->setToolTip(QStringLiteral("关于 Cropo"));
     connect(brand, &QPushButton::toggled, scene, &CaptureStudy::setAbout);
 
-    auto *dock = new QWidget(scene);
-    dock->setGeometry(34, CaptureStudy::dockY + 5, CaptureStudy::W - 68, CaptureStudy::dockH - 10);
-    auto *row = new QHBoxLayout(dock);
-    row->setContentsMargins(0, 0, 0, 0);
-    row->setSpacing(1);
-    auto item = [row](QString id, QString text, QString icon, int share, QColor ink) {
-        auto *b = new ActionButton(text);
-        b->setObjectName(id);
-        b->setAutoDefault(false);
-        b->setFixedHeight(62);
-        b->setProperty("inline", true);
-        b->setIcon(Appearance::icon(icon, ink));
-        b->setIconSize({22, 22});
-        b->setCursor(Qt::PointingHandCursor);
-        row->addWidget(b, share);
-        return b;
-    };
-    auto *start = item("capture", QStringLiteral("开始截图"), "capture", 153,
-                       QColor(Appearance::Design::ink));
-    start->setAccessibleName(QStringLiteral("开始区域截图"));
-    connect(start, &QPushButton::clicked, this, &Controller::capture);
-    const QColor ink(Appearance::Design::ink);
-    auto *record =
-        item("recordRegion", QStringLiteral("选区录屏"), "record", 128, QColor("#BF1937"));
-    connect(record, &QPushButton::clicked, this, &Controller::selectRecording);
-    auto *paste = item("pastePin", QStringLiteral("剪贴板贴图"), "paste", 140, ink);
-    connect(paste, &QPushButton::clicked, this, &Controller::pastePin);
-    auto *history = item("panelHistory", QStringLiteral("截图历史"), "history", 128, ink);
-    connect(history, &QPushButton::clicked, this, &Controller::showHistory);
-    auto tool = [scene](int x, QString icon, QString label) {
+    tabs_ = scene->tabs();
+    connect(tabs_->button(LauncherTabs::Capture), &QPushButton::clicked, this, &Controller::capture);
+    connect(tabs_->button(LauncherTabs::Record), &QPushButton::clicked, this, &Controller::selectRecording);
+    connect(tabs_->button(LauncherTabs::Paste), &QPushButton::clicked, this, &Controller::pastePin);
+    connect(tabs_->button(LauncherTabs::History), &QPushButton::clicked, this, &Controller::showHistory);
+    auto tool = [scene](int x, QString name, QString label) {
         auto *b = new ActionToolButton(scene);
+        b->setObjectName(name);
         b->setGeometry(x, 21, 42, 42);
         b->setProperty("inline", true);
-        b->setIcon(Appearance::icon(icon));
         b->setIconSize({21, 21});
         b->setToolTip(label);
         b->setAccessibleName(label);
         b->setCursor(Qt::PointingHandCursor);
         return b;
     };
-    auto *prefs = tool(508, "settings", QStringLiteral("截图与录屏设置"));
-    prefs->setObjectName("capturePreferences");
+    auto *theme = tool(464, "togglePanelTheme", {});
+    auto *prefs = tool(508, "capturePreferences", QStringLiteral("截图与录屏设置"));
     connect(prefs, &QToolButton::clicked, this, &Controller::showEnhancements);
-    auto *close = tool(552, "close", QStringLiteral("关闭到托盘"));
-    close->setObjectName("dismissPanel");
+    auto *close = tool(552, "dismissPanel", QStringLiteral("关闭到托盘"));
     connect(close, &QToolButton::clicked, &panel_, &QWidget::hide);
 
     auto *footer = new QWidget(scene);
@@ -478,10 +460,11 @@ void Controller::buildPanel() {
     keys->setContentsMargins(0, 0, 0, 0);
     keys->setSpacing(9);
     auto *label = new QLabel(QStringLiteral("截图快捷键"));
-    label->setStyleSheet("color:#1d1d1f;font-size:13px;");
     keys->addWidget(label);
-    keyEdit_ = new QKeySequenceEdit;
+    keyEdit_ = new QKeySequenceEdit(Shortcuts::instance().key("capture"));
     keyEdit_->setMaximumSequenceLength(1);
+    keyEdit_->installEventFilter(this);
+    connect(keyEdit_, &QObject::destroyed, this, [this] { setQuickKeyEditing(false); });
     keyEdit_->setAccessibleName(QStringLiteral("全局截图快捷键"));
     keyEdit_->setToolTip(QStringLiteral("点按后输入新的截图快捷键"));
     label->setBuddy(keyEdit_);
@@ -497,6 +480,7 @@ void Controller::buildPanel() {
         resizeField();
     }
     auto *apply = new ActionButton(QStringLiteral("应用"));
+    apply->setObjectName("applyCaptureKey");
     apply->setAutoDefault(false);
     apply->setFixedSize(68, 36);
     apply->setProperty("inline", true);
@@ -506,7 +490,9 @@ void Controller::buildPanel() {
             [this, apply](const QKeySequence &key) {
                 apply->setVisible(key != Shortcuts::instance().key("capture"));
             });
-    connect(apply, &QPushButton::clicked, this, [this, apply] {
+    connect(keyEdit_, &QObject::destroyed, apply, &QWidget::hide);
+    connect(apply, &QPushButton::clicked, keyEdit_, [this, apply] {
+        keyEdit_->clearFocus();
         updateHotkey(keyEdit_->keySequence());
         apply->hide();
     });
@@ -514,12 +500,37 @@ void Controller::buildPanel() {
     auto *bindings = new ActionButton(QStringLiteral("全部快捷键"));
     bindings->setProperty("inline", true);
     bindings->setObjectName("customizeShortcuts");
-    bindings->setIcon(Appearance::icon("keyboard"));
     bindings->setIconSize({21, 21});
     bindings->setFixedSize(112, 36);
     bindings->setAutoDefault(false);
     keys->addWidget(bindings);
     connect(bindings, &QPushButton::clicked, this, &Controller::showShortcuts);
+    const auto applyTheme = [this, theme, prefs, close, label, bindings] {
+        const bool dark = panel_.property("smokedGlass").toBool();
+        const QColor ink(dark ? "#f5f5f7" : Appearance::Design::ink);
+        const auto hint = dark ? QStringLiteral("切换到亮色") : QStringLiteral("切换到深色");
+        theme->setIcon(Appearance::icon(dark ? "sun" : "moon", ink));
+        theme->setToolTip(hint);
+        theme->setAccessibleName(hint);
+        prefs->setIcon(Appearance::icon("settings", ink));
+        close->setIcon(Appearance::icon("close", ink));
+        bindings->setIcon(Appearance::icon("keyboard", ink));
+        label->setStyleSheet(QStringLiteral("color:%1;font-size:13px;").arg(ink.name()));
+        // Refresh the existing editor without losing a pending shortcut.
+        if (auto *field = keyEdit_ ? keyEdit_->findChild<QLineEdit *>() : nullptr) {
+            field->style()->unpolish(field);
+            field->style()->polish(field);
+            field->update();
+        }
+        panel_.update();
+    };
+    applyTheme();
+    connect(theme, &QToolButton::clicked, this, [this, applyTheme] {
+        const bool dark = !panel_.property("smokedGlass").toBool();
+        panel_.setProperty("smokedGlass", dark);
+        applyTheme();
+        settings_.setValue("glass/darkPanel", dark);
+    });
     status_ = new QLabel(scene);
     status_->setWordWrap(true);
     status_->setAlignment(Qt::AlignCenter);
@@ -540,7 +551,8 @@ void Controller::setStatus(QString message, bool error) {
               "padding:8px 16px;");
     const int width = std::clamp(status_->fontMetrics().horizontalAdvance(message) + 46, 154, 554);
     const int height = std::max(36, status_->heightForWidth(width) + 3);
-    status_->setGeometry((panel_.width() - width) / 2, 285 - height, width, height);
+    // Leave room for the lifted tab lens, including its elastic overshoot.
+    status_->setGeometry((panel_.width() - width) / 2, 270 - height, width, height);
     status_->show();
     const int serial = status_->property("serial").toInt() + 1;
     status_->setProperty("serial", serial);
@@ -550,7 +562,97 @@ void Controller::setStatus(QString message, bool error) {
         }
     });
 }
+void Controller::refreshShortcutHints() {
+    const auto hint = [](const HotkeyService &key) {
+        return key.registered() ? key.sequence().toString(QKeySequence::NativeText) : QString();
+    };
+    const auto capture = hint(hotkey_);
+    const auto history = hint(historyHotkey_);
+    captureAction_->setText(capture.isEmpty() ? QStringLiteral("开始截图")
+                                              : QStringLiteral("开始截图\t%1").arg(capture));
+    historyAction_->setText(history.isEmpty() ? QStringLiteral("历史与分组…")
+                                              : QStringLiteral("历史与分组…\t%1").arg(history));
+    if (auto *button = panel_.findChild<QWidget *>("panelHistory")) {
+        button->setToolTip(history.isEmpty() ? QStringLiteral("截图历史")
+                                              : QStringLiteral("截图历史  %1").arg(history));
+    }
+    auto tip = capture.isEmpty() ? QStringLiteral("Cropo · 单击托盘截图")
+                                 : QStringLiteral("Cropo · 截图 %1").arg(capture);
+    if (!history.isEmpty()) {
+        tip += QStringLiteral(" · 历史 %1").arg(history);
+    }
+    tray_.setToolTip(tip);
+}
+bool Controller::eventFilter(QObject *object, QEvent *event) {
+    if (object == keyEdit_.data() && !quitting_) {
+        switch (event->type()) {
+        case QEvent::FocusIn:
+        case QEvent::WindowActivate:
+        case QEvent::Show:
+            setQuickKeyEditing(keyEdit_->isVisible() && keyEdit_->isActiveWindow() &&
+                               keyEdit_->hasFocus());
+            break;
+        case QEvent::FocusOut:
+        case QEvent::WindowDeactivate:
+        case QEvent::Hide:
+            setQuickKeyEditing(false);
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+void Controller::setQuickKeyEditing(bool editing) {
+    if (quitting_ || quickKeyEditing_ == editing) {
+        return;
+    }
+    quickKeyEditing_ = editing;
+    if (shortcutWindow_) {
+        return; // The full editor keeps both keys paused until its own close.
+    }
+    if (editing) {
+        hotkey_.release();
+        historyHotkey_.release();
+        refreshShortcutHints();
+    } else {
+        restoreGlobalShortcuts();
+    }
+}
+void Controller::restoreGlobalShortcuts() {
+    if (quickKeyEditing_) {
+        return;
+    }
+    const auto &shortcuts = Shortcuts::instance();
+    const auto capture = shortcuts.key("capture");
+    const auto history = shortcuts.key("history");
+    // Only restore applied bindings. A pending edit must survive loss of focus.
+    QString captureError, historyError;
+    if (!shortcuts.validate({}, &captureError)) {
+        refreshShortcutHints();
+        setStatus(captureError, true);
+        return;
+    }
+    // An unavailable global key must not prevent the other one from working.
+    hotkey_.replace(capture, &captureError);
+    if (history.isEmpty()) {
+        historyHotkey_.release();
+    } else {
+        historyHotkey_.replace(history, &historyError);
+    }
+    refreshShortcutHints();
+    if (!captureError.isEmpty()) {
+        setStatus(captureError, true);
+    } else if (!historyError.isEmpty()) {
+        setStatus(QStringLiteral("截图历史 · %1").arg(historyError), true);
+    }
+}
 void Controller::updateHotkey(const QKeySequence &sequence) {
+    if (shortcutWindow_) {
+        keyEdit_->setKeySequence(Shortcuts::instance().key("capture"));
+        showShortcuts();
+        return;
+    }
     QString error;
     auto keys = QMap<QString, QKeySequence>();
     for (const auto &a : Shortcuts::actions()) {
@@ -559,25 +661,21 @@ void Controller::updateHotkey(const QKeySequence &sequence) {
     keys["capture"] = sequence;
     if (!Shortcuts::instance().validate(keys, &error)) {
         setStatus(error, true);
-        keyEdit_->setKeySequence(hotkey_.sequence());
+        keyEdit_->setKeySequence(Shortcuts::instance().key("capture"));
         showBindingHint(keyEdit_);
         return;
     }
     if (!hotkey_.replace(sequence, &error)) {
         setStatus(error, true);
-        keyEdit_->setKeySequence(hotkey_.registered() ? hotkey_.sequence() : sequence);
+        keyEdit_->setKeySequence(Shortcuts::instance().key("capture"));
         showBindingHint(keyEdit_);
-        tray_.setToolTip(QStringLiteral("Cropo · 快捷键未就绪，单击托盘截图"));
         return;
     }
     settings_.setValue("hotkey", sequence.toString(QKeySequence::PortableText));
     settings_.sync();
     Shortcuts::instance().load(settings_);
-    keyEdit_->setKeySequence(sequence);
-    captureAction_->setText(
-        QStringLiteral("开始截图\t%1").arg(sequence.toString(QKeySequence::NativeText)));
-    tray_.setToolTip(QStringLiteral("Cropo · %1").arg(sequence.toString(QKeySequence::NativeText)));
     setStatus(QStringLiteral("就绪 · 快捷键已注册"));
+    restoreGlobalShortcuts();
     if (settings_.status() != QSettings::NoError) {
         setStatus(QStringLiteral("快捷键已生效，但配置目录无法写入，下次启动不会保留。"), true);
     }
@@ -602,12 +700,14 @@ void Controller::showShortcuts() {
         dialog->resize(
             680, std::min(586, std::max(399, dialog->screen()->availableGeometry().height() - 24)));
     }
-    // Let the key editor receive the current global key rather than starting a
-    // capture while the user is recording a replacement. Cancel restores it.
+    // The editor must receive both current global keys, even when swapping them.
     hotkey_.release();
+    historyHotkey_.release();
+    refreshShortcutHints();
     connect(dialog, &QObject::destroyed, this, [this] {
-        if (!quitting_) {
-            updateHotkey(Shortcuts::instance().key("capture"));
+        // Apply already registered both bindings. Only cancel needs to restore.
+        if (!quitting_ && !hotkey_.registered()) {
+            restoreGlobalShortcuts();
         }
     });
     auto *layout = new QVBoxLayout(dialog);
@@ -624,8 +724,8 @@ void Controller::showShortcuts() {
     header->addWidget(close);
     connect(close, &QToolButton::clicked, dialog, &QDialog::close);
     layout->addLayout(header);
-    auto *note =
-        new QLabel(QStringLiteral("点按右侧按键，再输入新组合。编辑时会暂停全局截图快捷键。"));
+    auto *note = new QLabel(QStringLiteral("点按右侧按键输入新组合。编辑时暂停全局快捷键。"
+                                          "清空「打开截图历史」可停用该键。"));
     note->setWordWrap(true);
     note->setProperty("look", "secondaryText");
     layout->addWidget(note);
@@ -700,6 +800,7 @@ void Controller::showShortcuts() {
         auto *field = new QKeySequenceEdit(Shortcuts::instance().key(action.id));
         field->setObjectName("binding_" + action.id);
         field->setMaximumSequenceLength(1);
+        field->setClearButtonEnabled(action.id == "history");
         field->setFinishingKeyCombinations({});
         field->setFixedSize(150, 32);
         field->setAccessibleName(action.label);
@@ -790,16 +891,23 @@ void Controller::showShortcuts() {
             reject("capture", error);
             return;
         }
-        settings_.setValue("hotkey", keys["capture"].toString(QKeySequence::PortableText));
-        Shortcuts::instance().apply(keys, settings_);
-        keyEdit_->setKeySequence(keys["capture"]);
-        captureAction_->setText(
-            QStringLiteral("开始截图\t%1").arg(Shortcuts::instance().hint("capture")));
-        tray_.setToolTip(QStringLiteral("Cropo · %1").arg(Shortcuts::instance().hint("capture")));
-        if (settings_.status() != QSettings::NoError) {
-            status->setText(QStringLiteral("本次已生效，但配置写入失败，请检查文件夹权限。"));
+        if (!keys["history"].isEmpty() && !historyHotkey_.replace(keys["history"], &error)) {
+            hotkey_.release();
+            reject("history", error);
             return;
         }
+        settings_.setValue("hotkey", keys["capture"].toString(QKeySequence::PortableText));
+        Shortcuts::instance().apply(keys, settings_);
+        if (keyEdit_) {
+            keyEdit_->setKeySequence(keys["capture"]);
+        }
+        if (settings_.status() != QSettings::NoError) {
+            hotkey_.release();
+            historyHotkey_.release();
+            status->setText(QStringLiteral("配置写入失败，关闭后仅本次生效。请检查文件夹权限。"));
+            return;
+        }
+        refreshShortcutHints();
         setStatus(QStringLiteral("全部快捷键已更新并保存。"));
         dialog->close();
     });
@@ -1108,6 +1216,7 @@ void Controller::beginCapture(bool recording) {
     // Keep the actual click/hotkey position. The pointer may have crossed a
     // monitor boundary by the time the desktop capture worker returns.
     const QPoint origin = physicalCursor();
+    tabs_->select(recording ? LauncherTabs::Record : LauncherTabs::Capture);
     recordingSelection_ = recording;
     if (HWND w = externalForeground()) {
         previousForeground_ = w;
@@ -1222,6 +1331,7 @@ void Controller::pastePin() {
         return;
     }
     QString error;
+    tabs_->select(LauncherTabs::Paste);
     const auto image = clipboardPinImage(&error);
     if (!image.isNull() && pins_.add(image, physicalCursor() + QPoint(16, 16), &error)) {
         panel_.hide();

@@ -41,7 +41,7 @@ $buildInfo = Join-Path $buildRoot 'build-info.json'
 & (Join-Path $projectRoot 'tools/write_build_info.ps1') -Binary $binary.FullName -Root $workspaceRoot -Output $buildInfo
 
 if ($Deploy) {
-    $releaseRoot = Join-Path $workspaceRoot 'outputs/cropo-0.5.9.1-stageE'
+    $releaseRoot = Join-Path $workspaceRoot 'outputs/cropo-0.5.9.2-stageE'
     New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null
     Copy-Item -LiteralPath $binary.FullName, $buildInfo -Destination $releaseRoot
     New-Item -ItemType Directory -Path (Join-Path $releaseRoot 'tools') -Force | Out-Null

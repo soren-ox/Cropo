@@ -3,12 +3,16 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <QtConcurrentRun>
+#include <QThread>
+#include <QElapsedTimer>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi1_2.h>
 #include <wrl/client.h>
 
 namespace {
@@ -39,6 +43,15 @@ float3 sampleBackdrop(float2 pixel) {
 }
 
 float4 pixel(float4 position : SV_Position) : SV_Target {
+    if (card.w < 0) {
+        // Low-pass before lensing. Four bilinear taps cover the native
+        // pixel footprint so moving over small text doesn't shimmer.
+        float2 uv = sourceOrigin + position.xy * sourceStep;
+        float2 d = max(0, (sourceStep - 1) * .4);
+        float2 t = float2(d.x, -d.y);
+        return float4(.25 * (sampleBackdrop(uv+d) + sampleBackdrop(uv-d) +
+                             sampleBackdrop(uv+t) + sampleBackdrop(uv-t)), 1);
+    }
     if (card.x > 0) {
         float2 halfSize = outputSize * 0.5;
         float band = 0.7 * min(halfSize.x, halfSize.y);
@@ -63,7 +76,26 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         }
         float3 rgb = sum / max(0.0001, weights);
         float y = dot(rgb, float3(0.2126,0.7152,0.0722));
-        return float4(saturate(lerp(y.xxx, rgb, 1.5)), 1);
+        rgb = lerp(y.xxx, rgb, 1.5);
+        if (card.w > 0) {
+            // The same rounded surface drives the reflection at straight
+            // edges and corners. Only the rim responds to the local light.
+            float2 v = position.xy - halfSize;
+            float2 q = abs(v) - halfSize + radius;
+            float2 corner = max(q, 0);
+            float depth = radius - length(corner) - min(0, max(q.x,q.y));
+            float rim = saturate(1 - abs(depth) / max(1, radius * .46));
+            float2 n = sign(v) * corner / max(.001, length(corner));
+            float2 l = card.yz - position.xy / outputSize;
+            float spec = saturate(dot(n, -l / max(.001, length(l))));
+            float2 shift = n * (rim * radius * .047);
+            float3 fringe = float3(sampleBackdrop(position.xy+shift).r,
+                                   sampleBackdrop(position.xy).g,
+                                   sampleBackdrop(position.xy-shift).b);
+            rgb = lerp(rgb, fringe, .09 * rim);
+            rgb += rim * rim * (.13 * spec * exp(-3.2 * dot(l,l)) - .018);
+        }
+        return float4(saturate(rgb), 1);
     }
     float2 centered = position.xy - outputSize * 0.5;
     float2 q = abs(centered) - outputSize * 0.5 + radius;
@@ -285,10 +317,78 @@ QImage renderSoftware(const QImage &texture, QSize output, const Constants &lens
     return result;
 }
 
+// Reuse both passes and staging memory per surface. Alternating between
+// different sized cards must not allocate a new set of textures per tick.
+struct LensTargets {
+    static D3D11_TEXTURE2D_DESC textureDesc(QSize size) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = UINT(size.width());
+        desc.Height = UINT(size.height());
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        return desc;
+    }
+    bool prepareSource(ID3D11Device *device, QSize size) {
+        if (sourceSize_ == size) {
+            return true;
+        }
+        auto desc = textureDesc(size);
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11ShaderResourceView> view;
+        ComPtr<ID3D11RenderTargetView> downsample;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)) ||
+            FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &downsample)) ||
+            FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &view))) {
+            return false;
+        }
+        source_ = std::move(texture);
+        downsample_ = std::move(downsample);
+        backdrop_ = std::move(view);
+        sourceSize_ = size;
+        return true;
+    }
+    bool prepareOutput(ID3D11Device *device, QSize size) {
+        if (outputSize_ == size) {
+            return true;
+        }
+        auto desc = textureDesc(size);
+        // The shader always writes opaque texels. Native BGRA can be
+        // resampled straight into the Qt backing store without swizzling.
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> texture, readback;
+        ComPtr<ID3D11RenderTargetView> view;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)) ||
+            FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &view))) {
+            return false;
+        }
+        desc.BindFlags = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &readback))) {
+            return false;
+        }
+        target_ = std::move(texture);
+        readback_ = std::move(readback);
+        view_ = std::move(view);
+        outputSize_ = size;
+        return true;
+    }
+
+    QSize sourceSize_, outputSize_;
+    ComPtr<ID3D11Texture2D> source_, target_, readback_;
+    ComPtr<ID3D11ShaderResourceView> backdrop_;
+    ComPtr<ID3D11RenderTargetView> view_, downsample_;
+};
+
 class LensRenderer {
   public:
     LensRenderer() {
-        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
                                      D3D11_SDK_VERSION, &device_, nullptr, &context_))) {
             return;
         }
@@ -339,20 +439,43 @@ class LensRenderer {
             qint64(source.width()) * source.height() > 4194304) {
             return {};
         }
-        if (!prepareSource(source.size()) || !prepareOutput(output)) {
+        if (!scratch_.prepareSource(device_.Get(), source.size()) ||
+            !scratch_.prepareOutput(device_.Get(), output)) {
             return {};
         }
-        context_->UpdateSubresource(source_.Get(), 0, nullptr, source.constBits(),
+        context_->UpdateSubresource(scratch_.source_.Get(), 0, nullptr, source.constBits(),
                                     UINT(source.bytesPerLine()), 0);
+        pass(scratch_.backdrop_.Get(), scratch_.view_.Get(), lens);
+        return read(scratch_, output);
+    }
+
+    ID3D11Device *device() const { return ready_ ? device_.Get() : nullptr; }
+
+    QImage drawCard(LensTargets &buffers, ID3D11ShaderResourceView *raw,
+                    QSize source, QRect crop, QSize size,
+                    double radius, double sigma, QPointF light) {
+        if (!ready_ || !raw || !buffers.prepareSource(device_.Get(), size) ||
+            !buffers.prepareOutput(device_.Get(), size)) return {};
+        const float w = float(size.width()), h = float(size.height());
+        Constants down{w,h,float(crop.x()),float(crop.y()),crop.width()/w,crop.height()/h,
+                       float(source.width()),float(source.height()),0,0,0,0,0,0,0,-1};
+        pass(raw, buffers.downsample_.Get(), down);
+        Constants lens{w,h,0,0,1,1,w,h,float(std::min(radius,.5*std::min(w,h))),0,0,0,
+                       float(sigma),float(light.x()),float(light.y()),1};
+        pass(buffers.backdrop_.Get(), buffers.view_.Get(), lens);
+        return read(buffers, size);
+    }
+
+  private:
+    void pass(ID3D11ShaderResourceView *texture, ID3D11RenderTargetView *target,
+              const Constants &lens) {
         context_->UpdateSubresource(constants_.Get(), 0, nullptr, &lens, 0, 0);
         D3D11_VIEWPORT viewport{0, 0, lens.width, lens.height, 0, 1};
         context_->RSSetViewports(1, &viewport);
-        auto *target = view_.Get();
         context_->OMSetRenderTargets(1, &target, nullptr);
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context_->VSSetShader(vertex_.Get(), nullptr, 0);
         context_->PSSetShader(pixel_.Get(), nullptr, 0);
-        auto *texture = backdrop_.Get();
         auto *sampler = sampler_.Get();
         auto *constants = constants_.Get();
         context_->PSSetShaderResources(0, 1, &texture);
@@ -362,14 +485,17 @@ class LensRenderer {
         texture = nullptr;
         context_->PSSetShaderResources(0, 1, &texture);
         context_->OMSetRenderTargets(0, nullptr, nullptr);
-        context_->CopyResource(readback_.Get(), target_.Get());
+    }
+    QImage read(const LensTargets &buffers, QSize output) {
+        auto *staging = buffers.readback_.Get();
+        context_->CopyResource(staging, buffers.target_.Get());
 
-        QImage result(output, QImage::Format_RGBA8888);
+        QImage result(output, QImage::Format_RGB32);
         if (result.isNull()) {
             return {};
         }
         D3D11_MAPPED_SUBRESOURCE pixels{};
-        if (FAILED(context_->Map(readback_.Get(), 0, D3D11_MAP_READ, 0, &pixels))) {
+        if (FAILED(context_->Map(staging, 0, D3D11_MAP_READ, 0, &pixels))) {
             ready_ = SUCCEEDED(device_->GetDeviceRemovedReason());
             return {};
         }
@@ -378,76 +504,115 @@ class LensRenderer {
             std::memcpy(result.scanLine(y), data + size_t(y) * pixels.RowPitch,
                         size_t(output.width()) * 4);
         }
-        context_->Unmap(readback_.Get(), 0);
+        context_->Unmap(staging, 0);
         return result;
     }
 
-  private:
-    static D3D11_TEXTURE2D_DESC textureDesc(QSize size) {
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = UINT(size.width());
-        desc.Height = UINT(size.height());
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        return desc;
-    }
-    bool prepareSource(QSize size) {
-        if (sourceSize_ == size) {
-            return true;
-        }
-        auto desc = textureDesc(size);
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        ComPtr<ID3D11Texture2D> texture;
-        ComPtr<ID3D11ShaderResourceView> view;
-        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &texture)) ||
-            FAILED(device_->CreateShaderResourceView(texture.Get(), nullptr, &view))) {
-            return false;
-        }
-        source_ = std::move(texture);
-        backdrop_ = std::move(view);
-        sourceSize_ = size;
-        return true;
-    }
-    bool prepareOutput(QSize size) {
-        if (outputSize_ == size) {
-            return true;
-        }
-        auto desc = textureDesc(size);
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        ComPtr<ID3D11Texture2D> texture, readback;
-        ComPtr<ID3D11RenderTargetView> view;
-        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &texture)) ||
-            FAILED(device_->CreateRenderTargetView(texture.Get(), nullptr, &view))) {
-            return false;
-        }
-        desc.BindFlags = 0;
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &readback))) {
-            return false;
-        }
-        target_ = std::move(texture);
-        readback_ = std::move(readback);
-        view_ = std::move(view);
-        outputSize_ = size;
-        return true;
-    }
-
     bool ready_ = false;
-    QSize sourceSize_, outputSize_;
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11VertexShader> vertex_;
     ComPtr<ID3D11PixelShader> pixel_;
     ComPtr<ID3D11SamplerState> sampler_;
     ComPtr<ID3D11Buffer> constants_;
-    ComPtr<ID3D11Texture2D> source_, target_, readback_;
-    ComPtr<ID3D11ShaderResourceView> backdrop_;
-    ComPtr<ID3D11RenderTargetView> view_;
+    LensTargets scratch_;
 };
+
+// Compiling the shaders on the first show must not block the entrance.
+// After construction only the GUI thread can touch this immediate context.
+LensRenderer *desktopRenderer() {
+    if (!QThread::isMainThread() || qEnvironmentVariableIsSet("CROPO_SOFTWARE_GLASS"))
+        return nullptr;
+    const auto start = [] { return QtConcurrent::run([] { return std::make_shared<LensRenderer>(); }); };
+    static auto build = start();
+    static QElapsedTimer unavailable;
+    if (!build.isFinished()) return nullptr;
+    auto *renderer = !build.isCanceled() ? build.result().get() : nullptr;
+    auto *device = renderer ? renderer->device() : nullptr;
+    if (device && SUCCEEDED(device->GetDeviceRemovedReason())) return renderer;
+    // Let software take over immediately. Retry off-thread after a driver
+    // reset, without compiling shaders every frame on unsupported machines.
+    if (!unavailable.isValid()) unavailable.start();
+    if (unavailable.elapsed() >= 5000) {
+        unavailable.invalidate();
+        build = start();
+    }
+    return nullptr;
+}
 } // namespace
+
+struct Optics::CardTexture::State {
+    LensTargets buffers;
+    ComPtr<IDXGISurface1> surface;
+    ComPtr<ID3D11ShaderResourceView> view;
+    ComPtr<ID3D11Device> owner;
+    QSize size;
+    bool acquired = false;
+    ~State() { if (acquired) surface->ReleaseDC(nullptr); }
+};
+Optics::CardTexture::CardTexture() = default;
+Optics::CardTexture::~CardTexture() = default;
+void Optics::CardTexture::warmUp() { desktopRenderer(); }
+
+void Optics::CardTexture::discard() {
+    state_.reset();
+    retry_.start();
+}
+
+HDC Optics::CardTexture::beginCopy(QSize size) {
+    if (retry_.isValid() && retry_.elapsed() < 2000) return nullptr;
+    auto *renderer = desktopRenderer();
+    auto *device = renderer ? renderer->device() : nullptr;
+    if (!device || size.isEmpty() || qint64(size.width())*size.height() > 2900000 ||
+        (state_ && state_->acquired)) return nullptr;
+    if (!state_ || state_->size != size || state_->owner.Get() != device) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = UINT(size.width());
+        desc.Height = UINT(size.height());
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+        auto next = std::make_unique<State>();
+        ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)) ||
+            FAILED(texture.As(&next->surface)) ||
+            FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &next->view))) {
+            discard();
+            return nullptr;
+        }
+        next->owner = device;
+        next->size = size;
+        state_ = std::move(next);
+    }
+    HDC dc = nullptr;
+    if (FAILED(state_->surface->GetDC(TRUE, &dc))) {
+        discard();
+        return nullptr;
+    }
+    state_->acquired = true;
+    return dc;
+}
+
+bool Optics::CardTexture::endCopy() {
+    if (!state_ || !state_->acquired) return false;
+    state_->acquired = false;
+    if (SUCCEEDED(state_->surface->ReleaseDC(nullptr))) return true;
+    discard();
+    return false;
+}
+
+QImage Optics::CardTexture::render(QRect crop, QSize output, double radius, double sigma,
+                                  QPointF light) {
+    auto *renderer = desktopRenderer();
+    if (!renderer || !state_ || state_->acquired || renderer->device() != state_->owner.Get() ||
+        crop.isEmpty() || !QRect(QPoint(),state_->size).contains(crop) || output.isEmpty() ||
+        qint64(output.width()) * output.height() > 150000) return {};
+    auto result = renderer->drawCard(state_->buffers, state_->view.Get(), state_->size, crop,
+                                     output, radius, sigma, light);
+    if (result.isNull()) discard();
+    return result;
+}
 
 QImage Optics::render(const QImage &source, const QRect &content, QSize output, double radius,
                       bool strongLens, bool *hardware, Backend backend, Profile profile,
@@ -498,9 +663,15 @@ QImage Optics::render(const QImage &source, const QRect &content, QSize output, 
         lens.rimWidth = lens.radius * .86f;
     }
 
-    if (backend == Backend::Preferred) {
-        static LensRenderer renderer;
-        auto result = renderer.draw(texture, output, lens);
+    if (backend != Backend::Software) {
+        // Already captured screenshot toolbars use the same warmed device
+        // and shader. Never wait for initialization on a first paint.
+        auto *renderer = backend == Backend::Warm ? desktopRenderer() : nullptr;
+        if (backend == Backend::Preferred) {
+            static thread_local LensRenderer fallback;
+            renderer = &fallback;
+        }
+        auto result = renderer ? renderer->draw(texture, output, lens) : QImage();
         if (!result.isNull()) {
             if (hardware) {
                 *hardware = true;

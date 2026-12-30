@@ -7,6 +7,7 @@
 #include <QIcon>
 #include <QTimer>
 #include <QMenu>
+#include <QPointer>
 #include <QPushButton>
 #include <QToolButton>
 
@@ -93,6 +94,8 @@ inline constexpr SpringProfile hoverY{6.2831853 / 12., .34};
 // Selection travels with continuous velocity. Menu and button tracking can be tuned independently.
 inline constexpr SpringProfile toolbarLens{0.34, 0.72};
 inline constexpr SpringProfile menuLens{0.29, 0.90};
+inline constexpr SpringProfile selectLens{0.20, 0.84};
+inline constexpr SpringProfile selectOpen{0.295, 0.80};
 inline constexpr SpringProfile buttonSelection{0.30, 0.90};
 // Hover and pointer tracking should settle without a visible second bounce.
 inline constexpr SpringProfile hover{0.29, 0.66};
@@ -153,9 +156,12 @@ class SurfaceMenu : public QMenu {
   protected:
     void paintEvent(QPaintEvent *) override;
     void hideEvent(QHideEvent *) override;
+    void mousePressEvent(QMouseEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
 
   private:
     void syncSelection();
+    QRectF selectionGeometry() const;
     void paintItem(QPainter &, QAction *, const QRect &);
     QImage rowLens_;
     QRect sampledRow_;
@@ -175,6 +181,8 @@ class GlassComboBox : public QComboBox {
 
   private:
     void openChevron(bool open);
+    QPointer<SurfaceMenu> popup_;
+    bool opensAbove_ = false;
     SpringValue chevron_{0, 0, 0};
     Appearance::FrameTrack timer_;
 };

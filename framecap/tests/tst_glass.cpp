@@ -13,6 +13,8 @@
 #include <QJsonObject>
 #include <QGraphicsOpacityEffect>
 #include <QScopeGuard>
+#include <QScreen>
+#include <QStandardItemModel>
 #include <dwmapi.h>
 
 namespace {
@@ -325,6 +327,66 @@ class GlassTests : public QObject {
             QVERIFY(std::abs(face.pixelColor(180, 100).red() - 128) < 55);
         }
     }
+    void cardTextureCropsRelightsAndResizes() {
+        if (qEnvironmentVariableIsSet("CROPO_SOFTWARE_GLASS"))
+            QSKIP("Desktop GPU glass is disabled");
+        Optics::CardTexture texture;
+        Optics::CardTexture::warmUp();
+        const QSize initial(320, 192);
+        HDC dc = nullptr;
+        // Shader compilation is asynchronous. Skip only before the first successful acquisition.
+        if (!QTest::qWaitFor([&] { return dc || (dc = texture.beginCopy(initial)); }, 3000))
+            QSKIP("D3D11 GDI-compatible card textures are unavailable");
+        const auto release = qScopeGuard([&] { if (dc) texture.endCopy(); });
+        auto fill = [](HDC target, RECT rect, COLORREF color) {
+            const auto brush = CreateSolidBrush(color);
+            if (!brush) return false;
+            const bool painted = FillRect(target, &rect, brush) != 0;
+            DeleteObject(brush);
+            return painted;
+        };
+        // Reverse the colours on reuse, then change both the input and output dimensions.
+        for (int i = 0; i < 3; ++i) {
+            const QSize size = i == 2 ? QSize(400, 224) : initial;
+            const QSize output = i == 2 ? QSize(100, 72) : QSize(96, 64);
+            const int half = size.width() / 2;
+            const QRect left(0, 0, half, size.height()), right = left.translated(half, 0);
+            auto draw = [&](QRect crop, QPointF light) {
+                return texture.render(crop, output, 18., 2., light);
+            };
+            const QPointF nearLeft(.12, .5), nearRight(.88, .5);
+            if (i) dc = texture.beginCopy(size);
+            QVERIFY(dc);
+            QVERIFY(!texture.beginCopy(size));
+            QVERIFY(draw(left, nearLeft).isNull());
+            const auto red = RGB(176, 90, 90), blue = RGB(90, 90, 176);
+            QVERIFY(fill(dc, {0, 0, half, size.height()}, i == 1 ? blue : red));
+            QVERIFY(fill(dc, {half, 0, size.width(), size.height()}, i == 1 ? red : blue));
+            QVERIFY(texture.endCopy());
+            dc = nullptr;
+            QVERIFY(!texture.endCopy());
+            QVERIFY(draw(left.translated(-1, 0), nearLeft).isNull());
+            QVERIFY(draw(right.translated(1, 0), nearLeft).isNull());
+            QVERIFY(draw(left.translated(0, -1), nearLeft).isNull());
+            QVERIFY(draw(right.translated(0, 1), nearLeft).isNull());
+
+            const auto a = draw(left, nearLeft);
+            const auto b = draw(right, nearLeft);
+            const auto relit = draw(left, nearRight);
+            QCOMPARE(a.size(), output);
+            QCOMPARE(b.size(), output);
+            QCOMPARE(relit.size(), output);
+            const auto center = a.rect().center();
+            const auto l = a.pixelColor(center), r = b.pixelColor(center);
+            const int sign = i == 1 ? -1 : 1;
+            QVERIFY(sign * (l.red() - l.blue()) > 80);
+            QVERIFY(sign * (r.blue() - r.red()) > 80);
+            QCOMPARE(relit.pixelColor(center), l);
+            const int y = center.y(), x = output.width() - 2;
+            QVERIFY(a.pixelColor(1, y).green() > relit.pixelColor(1, y).green() + 3);
+            QVERIFY(relit.pixelColor(x, y).green() > a.pixelColor(x, y).green() + 3);
+        }
+    }
     void animatedSurfaceHideRestoresWholeBackdropImmediately() {
         Appearance::setOptions({});
         QWidget fixture(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
@@ -444,50 +506,120 @@ class GlassTests : public QObject {
             QCOMPARE(image.pixel(pad - 2, y), image.pixel(pad - 2, h / 2));
         }
     }
-    void closeMidShadowFadeDoesNotResurrectPopup() {
+    void shadowAppearsDuringEntrance_data() {
+        QTest::addColumn<QString>("kind");
+        for (const auto &kind : {"dialog", "menu", "comboOptions", "sideDialog", "downCombo"})
+            QTest::newRow(kind) << QString::fromLatin1(kind);
+    }
+    void shadowAppearsDuringEntrance() {
+        QFETCH(QString, kind);
+        Appearance::setOptions({});
+        if (!Appearance::options().transparency || Appearance::options().reducedMotion)
+            QSKIP("Motion or transparency disabled");
+        QWidget fixture(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        fixture.setAttribute(Qt::WA_ShowWithoutActivating);
+        fixture.setStyleSheet("background: white");
+        fixture.setGeometry(50, 50, 540, 440);
+        fixture.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&fixture));
+        RoundedDialog dialog;
+        SurfaceMenu menu;
+        const bool side = kind == "sideDialog";
+        const bool down = kind == "downCombo";
+        menu.setObjectName(down ? QStringLiteral("comboOptions") : kind);
+        menu.addAction("One");
+        menu.addAction("Two");
+        menu.addAction("Three");
+        QWidget &surface = (kind == "dialog" || side) ? static_cast<QWidget &>(dialog) : menu;
+        surface.setWindowFlag(Qt::WindowStaysOnTopHint);
+        surface.setAttribute(Qt::WA_ShowWithoutActivating);
+        surface.setGeometry(160, 150, 240, 180);
+        // Probe just outside the edge nearest the trigger. The opposite
+        // edge can still be far from its final position during the spring.
+        if (side) dialog.setProperty("growthSource", QRect(105, 230, 20, 20));
+        if (&surface == &menu) menu.setProperty("growthSource", QRect(270, down ? 100 : 345, 20, 20));
+        DwmFlush();
+        QElapsedTimer elapsed;
+        elapsed.start();
+        surface.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&surface));
+        const auto exposed = elapsed.elapsed();
+        const auto owner = reinterpret_cast<HWND>(surface.winId());
+        QCOMPARE(attachedShadows(owner).size(), 1);
+        RECT face{};
+        QVERIFY(GetWindowRect(owner, &face));
+        const auto dpr = surface.devicePixelRatioF();
+        const int x = side ? face.left - qRound(3 * dpr) : (face.left + face.right) / 2;
+        const int y = side ? (face.top + face.bottom) / 2
+                           : down ? face.top - qRound(2 * dpr) : face.bottom + qRound(8 * dpr);
+        const auto visible = [&] {
+            const auto shadows = attachedShadows(owner);
+            if (shadows.size() != 1 || !IsWindowVisible(shadows.first())) return false;
+            DwmFlush();
+            const HDC dc = GetDC(nullptr);
+            const auto pixel = GetPixel(dc, x, y);
+            ReleaseDC(nullptr, dc);
+            return pixel != CLR_INVALID && GetRValue(pixel) < 254;
+        };
+        while (!visible() && elapsed.elapsed() < 2000) QTest::qWait(2);
+        qInfo() << "exposed ms" << exposed << "shadow ms" << elapsed.elapsed()
+                << "window opacity" << surface.windowOpacity();
+        QVERIFY(visible());
+        QVERIFY2(surface.property("entranceAnimating").toBool(), "Shadow waited for the spring");
+        QVERIFY(surface.windowOpacity() < 1.);
+        const HWND first = attachedShadows(owner).first();
+        QTRY_VERIFY_WITH_TIMEOUT(!surface.property("entranceAnimating").toBool(), 2000);
+        QCOMPARE(attachedShadows(owner), QList<HWND>{first});
+        QVERIFY(visible());
+        surface.hide();
+        QVERIFY(attachedShadows(owner).isEmpty());
+    }
+    void closeMidShadowEntranceDoesNotResurrectPopup() {
         const auto restore=qScopeGuard([]{Appearance::setOptions({});});
         Appearance::setOptions({});
         if(!Appearance::options().transparency || Appearance::options().reducedMotion)
             QSKIP("Motion or transparency disabled");
-        QWidget surface(nullptr,Qt::Dialog|Qt::FramelessWindowHint|Qt::NoDropShadowWindowHint);
+        RoundedDialog surface;
         surface.setAttribute(Qt::WA_ShowWithoutActivating);
-        Appearance::Detail::attachCardShadow(&surface);
         surface.setGeometry(104,100,244,170);
-        surface.setProperty("entranceAnimating",true);
+        surface.setProperty("growthSource", QRect(50, 140, 30, 30));
         surface.show();
         QVERIFY(QTest::qWaitForWindowExposed(&surface));
         HWND h=reinterpret_cast<HWND>(surface.winId());
         for(int n=0;n<4;++n){
-            surface.setProperty("entranceAnimating",false);
             QCOMPARE(attachedShadows(h).size(),1);
+            QVERIFY(surface.property("entranceAnimating").toBool());
             QTest::qWait(15);
             surface.move(105+2*n,101+n);
+            surface.resize(244+n,170+n);
             surface.hide();
             QVERIFY(attachedShadows(h).isEmpty());
-            surface.setProperty("entranceAnimating",true);
             surface.show();
             QTest::qWait(20);
-            QVERIFY(attachedShadows(h).isEmpty());
+            QCOMPARE(attachedShadows(h).size(),1);
         }
         surface.hide();
         QTest::qWait(180);
         QVERIFY(attachedShadows(h).isEmpty());
         // Exercise both completion and cancellation after the first DIB
-        // allocation. Repeated fades must not retain a bitmap or DC per show.
-        surface.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&surface));
+        // allocation. Repeated entrances must not retain a bitmap or DC per show.
         const DWORD baseline = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         QVERIFY(baseline != 0);
         for (int i = 0; i < 8; ++i) {
-            surface.setProperty("entranceAnimating", false);
+            surface.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&surface));
             QCOMPARE(attachedShadows(h).size(), 1);
-            QTest::qWait(i % 2 ? 150 : 12);
-            surface.setProperty("entranceAnimating", true);
+            if (i % 2) {
+                QTRY_VERIFY_WITH_TIMEOUT(!surface.property("entranceAnimating").toBool(), 2000);
+            } else {
+                QTest::qWait(12);
+            }
+            surface.hide();
             QVERIFY(attachedShadows(h).isEmpty());
         }
         QTest::qWait(30);
         const DWORD remaining = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
-        qInfo() << "GDI objects before and after shadow fades" << baseline << remaining;
+        qInfo() << "GDI objects before and after shadow entrances" << baseline << remaining;
         QVERIFY(remaining <= baseline + 2);
     }
     void shadowTracksRapidNativeChanges() {
@@ -551,8 +683,12 @@ class GlassTests : public QObject {
             surface.showNormal();
             QTRY_VERIFY_WITH_TIMEOUT(aligned(), 1500);
             surface.setProperty("entranceAnimating", true);
-            QVERIFY(attachedShadows(owner).isEmpty());
+            QVERIFY(aligned());
             surface.setProperty("entranceAnimating", false);
+            QVERIFY(aligned());
+            surface.setProperty("captureExcluded", true);
+            QVERIFY(attachedShadows(owner).isEmpty());
+            surface.setProperty("captureExcluded", QVariant());
             QTRY_VERIFY_WITH_TIMEOUT(aligned(), 1500);
             Appearance::setOptions({true, false, false, 0., 0.});
             surface.update();
@@ -637,36 +773,304 @@ class GlassTests : public QObject {
         QCOMPARE(cropFrame(captureDesktop(monitors), area), before);
         Appearance::setOptions({});
     }
-    void nativeMoveDefersSamplingUntilRelease() {
+    void nativeMoveDropsOldBackdrop_data() {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<bool>("smoked");
+        QTest::newRow("main") << QStringLiteral("alpinePanel") << false;
+        QTest::newRow("launcher") << QStringLiteral("alpinePanel") << true;
+        QTest::newRow("dialog") << QStringLiteral("dialog") << false;
+    }
+    void nativeMoveDropsOldBackdrop() {
         Appearance::setOptions({true, false, false});
         const auto reset = qScopeGuard([] { Appearance::setOptions({}); });
         if (Appearance::options().transparency <= 0) QSKIP("Windows transparency disabled");
         Pattern ground;
-        ground.setGeometry(30, 30, 640, 480);
+        ground.setGeometry(30, 30, 760, 420);
         ground.show();
         QVERIFY(QTest::qWaitForWindowExposed(&ground));
+        DwmFlush();
+        QFETCH(QString, name);
+        QFETCH(bool, smoked);
         RoundedDialog surface;
-        surface.setWindowFlags(surface.windowFlags() | Qt::WindowStaysOnTopHint);
-        surface.setGeometry(80, 90, 320, 220);
+        surface.setObjectName(name);
+        surface.setProperty("smokedGlass", smoked);
+        surface.setWindowFlags(surface.windowFlags() | Qt::WindowStaysOnTopHint |
+                               Qt::WindowDoesNotAcceptFocus);
+        surface.setAttribute(Qt::WA_ShowWithoutActivating);
+        surface.setGeometry(100, 268, 224, 138);
+        surface.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&surface));
+        const auto hwnd = reinterpret_cast<HWND>(surface.winId());
+        const auto material = [&] {
+            const auto image = surface.property("liquidPlate").value<QImage>();
+            return image.isNull() ? QColor() : image.pixelColor(image.rect().center());
+        };
+        const auto desktop = [&] {
+            DwmFlush();
+            RECT r{};
+            if (!GetWindowRect(hwnd, &r)) return QColor();
+            const HDC dc = GetDC(nullptr);
+            const auto rgb = GetPixel(dc, (r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            ReleaseDC(nullptr, dc);
+            return rgb == CLR_INVALID ? QColor() : QColor(GetRValue(rgb), GetGValue(rgb), GetBValue(rgb));
+        };
+        const auto red = [](QColor c) { return c.isValid() && c.red() > c.blue() + 30; };
+        const auto blue = [](QColor c) { return c.isValid() && c.blue() > c.red() + 30; };
+        QTRY_VERIFY_WITH_TIMEOUT(red(material()) && red(desktop()), 3000);
+        const auto initial = material();
+        if (smoked) QVERIFY(initial.lightness() < 110);
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+        QCOMPARE(material(), initial);
+        surface.move(460, 268);
+        QCoreApplication::processEvents();
+        const auto first = material();
+        const auto screen = desktop();
+        qInfo() << "red to blue, before release:" << initial << first << screen;
+        QVERIFY(blue(first));
+        if (smoked) QVERIFY(first.lightness() < 110);
+        QVERIFY(qAbs(first.alpha() - initial.alpha()) <= 1);
+        QTRY_VERIFY_WITH_TIMEOUT(blue(material()) && blue(desktop()), 1500);
+        QVERIFY(surface.property("movingGlass").toBool());
+        // Reverse without releasing. The blue image must also disappear.
+        surface.move(100, 268);
+        QCoreApplication::processEvents();
+        qInfo() << "reverse before release" << material() << surface.property("liquidGeometry")
+                << surface.property("dragTile").isValid();
+        QVERIFY(red(material()));
+        QVERIFY(qAbs(material().alpha() - initial.alpha()) <= 1);
+        QTRY_VERIFY_WITH_TIMEOUT(red(material()) && red(desktop()), 1500);
+        // Release in the same event turn as the final move, before any timer.
+        surface.move(460, 268);
+        SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+        QVERIFY(blue(material()));
+        QVERIFY(!surface.property("dragTile").isValid());
+        QTRY_VERIFY_WITH_TIMEOUT(surface.property("liquidGeometry").toRect() == surface.geometry(), 1500);
+        QTRY_VERIFY_WITH_TIMEOUT(blue(desktop()), 1500);
+        if (smoked) QVERIFY(material().lightness() < 110);
+        surface.hide();
+    }
+    void nativeMoveKeepsDetailAtDesktopCoordinates() {
+        Appearance::setOptions({true, false, false});
+        const auto reset = qScopeGuard([] { Appearance::setOptions({}); });
+        if (Appearance::options().transparency <= 0) QSKIP("Windows transparency disabled");
+        QWidget ground(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        ground.setAttribute(Qt::WA_ShowWithoutActivating);
+        ground.setStyleSheet("background:#101010");
+        ground.setGeometry(40, 40, 600, 400);
+        QWidget stripe(&ground);
+        stripe.setGeometry(200, 0, 400, 400);
+        stripe.setStyleSheet("background:#787878");
+        ground.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&ground));
+        DwmFlush();
+        RoundedDialog surface;
+        surface.setObjectName("alpinePanel");
+        surface.setWindowFlag(Qt::WindowStaysOnTopHint);
+        surface.setAttribute(Qt::WA_ShowWithoutActivating);
+        surface.setGeometry(80, 110, 320, 200);
+        surface.show();
+        const auto plate = [&] { return surface.property("liquidPlate").value<QImage>(); };
+        const auto light = [](const QImage &image, int x) {
+            return qGray(image.pixelColor(x * image.width() / 4, image.height() / 2).rgb());
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!plate().isNull() && light(plate(), 3) - light(plate(), 1) > 20, 3000);
+        const auto before = plate();
+        const HWND hwnd = reinterpret_cast<HWND>(surface.winId());
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+        // Track the fixed stripe as it travels across the glass, including
+        // small moves that fit in the margin of the same desktop sample.
+        for (const int dx : {1, 32, 64, 96, 128, 96, 64, 32, 0}) {
+            surface.move(80 + dx, 110);
+            QTRY_COMPARE_WITH_TIMEOUT(surface.property("liquidGeometry").toRect(),
+                                      surface.geometry(), 500);
+            const auto during = plate();
+            QVERIFY(!during.isNull());
+            const int y = during.height() / 2;
+            const int boundary = qRound((160 - dx) * surface.devicePixelRatioF());
+            const int offset = qRound(16 * surface.devicePixelRatioF());
+            QVERIFY(qAbs(qGray(during.pixelColor(boundary - offset, y).rgb()) - light(before, 1)) <= 4);
+            QVERIFY(qAbs(qGray(during.pixelColor(boundary + offset, y).rgb()) - light(before, 3)) <= 4);
+        }
+        SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!plate().isNull() && light(plate(), 3) - light(plate(), 1) > 20, 3000);
+        surface.hide();
+    }
+    void nativeMoveUpdatesWithoutPausing_data() {
+        nativeMoveDropsOldBackdrop_data();
+    }
+    void nativeMoveUpdatesWithoutPausing() {
+        Appearance::setOptions({true, false, false});
+        const auto reset = qScopeGuard([] { Appearance::setOptions({}); });
+        if (Appearance::options().transparency <= 0) QSKIP("Windows transparency disabled");
+        Pattern ground;
+        ground.setGeometry(30, 30, 760, 420);
+        ground.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&ground));
+        DwmFlush();
+        QFETCH(QString, name);
+        QFETCH(bool, smoked);
+        RoundedDialog surface;
+        surface.setObjectName(name);
+        surface.setProperty("smokedGlass", smoked);
+        surface.setWindowFlags(surface.windowFlags() | Qt::WindowStaysOnTopHint |
+                               Qt::WindowDoesNotAcceptFocus);
+        surface.setAttribute(Qt::WA_ShowWithoutActivating);
+        surface.setGeometry(100, 268, 224, 138);
         surface.show();
         const HWND hwnd = reinterpret_cast<HWND>(surface.winId());
         auto *clock = surface.findChild<QTimer *>("cardRefresh");
         QVERIFY(clock);
         QTRY_VERIFY_WITH_TIMEOUT(surface.property("glassFingerprint").isValid(), 3000);
+        const auto plate = surface.property("liquidPlate").value<QImage>();
+        const auto edge = surface.property("liquidEdge").value<QImage>();
+        QVERIFY(!plate.isNull() && !edge.isNull());
         SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
         QVERIFY(surface.property("movingGlass").toBool());
-        for (int i = 1; i <= 12; ++i) surface.move(80 + i * 5, 90 + i * 3);
-        QTest::qWait(100);
-        QVERIFY(!clock->isActive());
-        QVERIFY(!surface.property("glassFingerprint").isValid());
+        QCOMPARE(surface.property("liquidPlate").value<QImage>().cacheKey(), plate.cacheKey());
+        const QPoint center = plate.rect().center();
+        const auto material = [&] { return surface.property("liquidPlate").value<QImage>(); };
+        const auto hue = [&] {
+            const auto image = material();
+            if (image.isNull()) return 0;
+            const auto c = image.pixelColor(center);
+            return c.red() - c.blue();
+        };
+        // Cross the colour boundary in both directions without a quiet
+        // interval. Check actual pixels outside the lens transition zone.
+        int updates = 0;
+        auto key = plate.cacheKey();
+        for (int i = 1; i <= 60; ++i) {
+            const int x = 100 + 12 * (30 - qAbs(30 - i));
+            surface.move(x, 268);
+            QTest::qWait(10);
+            const auto image = material();
+            QVERIFY(!image.isNull() && surface.property("liquidEdge").isValid());
+            QVERIFY(qAbs(qAlpha(image.pixel(center)) - qAlpha(plate.pixel(center))) <= 1);
+            if (x + 112 < 410 - 48) QVERIFY(hue() > 30);
+            if (x + 112 > 410 + 48) QVERIFY(hue() < -30);
+            if (image.cacheKey() != key) ++updates;
+            key = image.cacheKey();
+        }
+        QVERIFY(updates >= 12);
+        // A stationary hold is still live, including changes under the HWND.
+        QVERIFY(surface.property("movingGlass").toBool());
+        ground.alternate = true;
+        ground.repaint();
+        QTRY_VERIFY_WITH_TIMEOUT(hue() < -30, 1000);
+        ground.alternate = false;
+        ground.repaint();
+        QTRY_VERIFY_WITH_TIMEOUT(hue() > 30, 1000);
+        const auto moving = material();
+        // Both GPU modes use the same grid. With identical pixels Qt can
+        // retain the same image, so change the source exactly at release.
+        ground.alternate = true;
+        ground.repaint();
         SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+        QVERIFY(!surface.property("dragTile").isValid());
         QTRY_VERIFY_WITH_TIMEOUT(surface.property("glassFingerprint").isValid(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(hue() < -30, 1000);
         QCOMPARE(surface.property("liquidGeometry").toRect(), surface.geometry());
+        QVERIFY(surface.property("liquidPlate").value<QImage>().cacheKey() != moving.cacheKey());
+        QVERIFY(surface.property("liquidEdge").value<QImage>().cacheKey() != edge.cacheKey());
         DWORD affinity = 1;
         QVERIFY(GetWindowDisplayAffinity(hwnd, &affinity));
         QCOMPARE(affinity, DWORD(WDA_NONE));
+        QVERIFY(surface.property("cardTile").isValid());
+        surface.hide();
+        QVERIFY(!surface.property("cardTile").isValid());
+        QVERIFY(!clock->isActive());
+    }
+    void liveGlassPreservesRecordingExclusion() {
+        Appearance::setOptions({true, false, false});
+        const auto reset = qScopeGuard([] { Appearance::setOptions({}); });
+        if (Appearance::options().transparency <= 0) QSKIP("Windows transparency disabled");
+        Pattern ground;
+        ground.setGeometry(30, 30, 760, 420);
+        ground.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&ground));
+        RoundedDialog surface;
+        surface.setAttribute(Qt::WA_ShowWithoutActivating);
+        surface.setWindowFlag(Qt::WindowStaysOnTopHint);
+        surface.setGeometry(100, 268, 224, 138);
+        surface.show();
+        const auto hwnd = reinterpret_cast<HWND>(surface.winId());
+        const auto hue = [&] {
+            const auto plate = surface.property("liquidPlate").value<QImage>();
+            if (plate.isNull()) return 0;
+            const auto c = plate.pixelColor(plate.rect().center());
+            return c.red() - c.blue();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(hue() > 30, 3000);
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(surface.property("dragTile").isValid(), 1000);
+        constexpr DWORD excluded = 0x11;
+        if (!SetWindowDisplayAffinity(hwnd, excluded)) QSKIP("Display affinity unsupported");
+        const auto restore = qScopeGuard([=] { SetWindowDisplayAffinity(hwnd, WDA_NONE); });
+        ground.alternate = true;
+        ground.repaint();
+        QTRY_VERIFY_WITH_TIMEOUT(!surface.property("dragTile").isValid(), 1000);
+        SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(surface.property("cardTile").isValid(), 1000);
+        DWORD affinity = 0;
+        QVERIFY(GetWindowDisplayAffinity(hwnd, &affinity));
+        QCOMPARE(affinity, excluded);
+        QVERIFY(hue() > 30);
+        QVERIFY(SetWindowDisplayAffinity(hwnd, WDA_NONE));
+        QTRY_VERIFY_WITH_TIMEOUT(hue() < -30, 1500);
+        surface.hide();
+    }
+    void nativeMoveReleasesBufferOnInterruption() {
+        Appearance::setOptions({true, false, false});
+        const auto reset = qScopeGuard([] { Appearance::setOptions({}); });
+        if (Appearance::options().transparency <= 0) QSKIP("Windows transparency disabled");
+        Pattern ground;
+        ground.setGeometry(30, 30, 760, 420);
+        ground.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&ground));
+        DwmFlush();
+        RoundedDialog surface;
+        surface.setWindowFlags(surface.windowFlags() | Qt::WindowStaysOnTopHint |
+                               Qt::WindowDoesNotAcceptFocus);
+        surface.setAttribute(Qt::WA_ShowWithoutActivating);
+        surface.setGeometry(100, 268, 224, 138);
+        surface.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&surface));
+        const HWND hwnd = reinterpret_cast<HWND>(surface.winId());
+        auto *clock = surface.findChild<QTimer *>("cardRefresh");
+        QVERIFY(clock);
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(surface.property("dragTile").isValid(), 1500);
+        Appearance::setOptions({true, true, false});
+        QVERIFY(!surface.property("dragTile").isValid());
+        QVERIFY(!clock->isActive());
+        surface.move(460, 268);
+        Appearance::setOptions({true, false, false});
+        QTRY_VERIFY_WITH_TIMEOUT(surface.property("dragTile").isValid(), 1500);
+        QCOMPARE(surface.property("liquidGeometry").toRect(), surface.geometry());
+        // A window above the final position blocks the read. Don't leave
+        // the blue image on the uncovered portion after an immediate release.
+        QWidget cover(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
+                               Qt::WindowDoesNotAcceptFocus);
+        cover.setAttribute(Qt::WA_ShowWithoutActivating);
+        cover.setGeometry(110, 275, 60, 60);
+        cover.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&cover));
+        surface.move(100, 268);
+        SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+        QVERIFY(!surface.property("dragTile").isValid());
+        QVERIFY(!surface.property("liquidGeometry").isValid());
+        const auto image = surface.property("liquidPlate").value<QImage>();
+        QVERIFY(!image.isNull());
+        const auto c = image.pixelColor(image.rect().center());
+        QVERIFY(qAbs(c.red() - c.blue()) < 5);
+        cover.hide();
+        QTRY_COMPARE_WITH_TIMEOUT(surface.property("liquidGeometry").toRect(), surface.geometry(), 1500);
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(surface.property("dragTile").isValid(), 1500);
         surface.hide();
         QVERIFY(!clock->isActive());
+        QVERIFY(!surface.property("dragTile").isValid());
+        QVERIFY(!surface.property("movingGlass").toBool());
     }
     void cardSuppressesTextAndRefreshesInPlace() {
         Appearance::setOptions({true, false, false});
@@ -957,6 +1361,105 @@ class GlassTests : public QObject {
         Appearance::setOptions({});
     }
 
+    void comboOpensAwayFromEdgeAndSkipsDisabledRows_data() {
+        QTest::addColumn<bool>("above");
+        QTest::addColumn<bool>("reduced");
+        QTest::newRow("top") << false << false;
+        QTest::newRow("bottom") << true << false;
+        QTest::newRow("bottom-reduced") << true << true;
+    }
+    void comboOpensAwayFromEdgeAndSkipsDisabledRows() {
+        QFETCH(bool, above);
+        QFETCH(bool, reduced);
+        const auto restore = qScopeGuard([] { Appearance::setOptions({}); });
+        Appearance::setOptions({reduced, false, false});
+        const QRect area = QGuiApplication::primaryScreen()->availableGeometry();
+        QWidget host(nullptr, Qt::Tool | Qt::FramelessWindowHint);
+        host.setGeometry(area.center().x() - 120, above ? area.bottom() - 63 : area.top(), 240, 64);
+        GlassComboBox combo(&host);
+        combo.setGeometry(12, 12, 216, 40);
+        combo.addItems({"Previous", "Current", "Disabled", "Heading", "Next"});
+        combo.setCurrentIndex(1);
+        auto *model = qobject_cast<QStandardItemModel *>(combo.model());
+        QVERIFY(model);
+        model->item(2)->setEnabled(false);
+        model->item(3)->setSelectable(false);
+        QSignalSpy activated(&combo, &QComboBox::activated);
+        QSignalSpy textActivated(&combo, &QComboBox::textActivated);
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        const QRect trigger(combo.mapToGlobal(QPoint()), combo.size());
+        QTest::mouseClick(&combo, Qt::LeftButton);
+        QPointer<SurfaceMenu> menu = combo.findChild<SurfaceMenu *>("comboOptions");
+        QVERIFY(menu && menu->isVisible());
+        QCOMPARE(menu->property("growthSource").toRect(), trigger);
+        const auto options = Appearance::options();
+        QCOMPARE(menu->property("entranceAnimating").toBool(),
+                 !options.reducedMotion && !options.highContrast);
+        const QRect bounds = menu->geometry();
+        QVERIFY(area.adjusted(-1, -1, 1, 1).contains(bounds));
+        const int gap = above ? trigger.top() - bounds.bottom() - 1
+                              : bounds.top() - trigger.bottom() - 1;
+        QVERIFY2(qAbs(gap - 12) <= 1, qPrintable(QString("Unexpected gap of %1 px").arg(gap)));
+        QCOMPARE(menu->actions().size(), combo.count());
+        QCOMPARE(menu->activeAction(), menu->actions().at(1));
+        QVERIFY(!menu->actions().at(2)->isEnabled());
+        QVERIFY(!menu->actions().at(3)->isEnabled());
+        QTest::keyClick(menu.data(), Qt::Key_Down);
+        QCOMPARE(menu->activeAction(), menu->actions().at(4));
+        QCOMPARE(combo.currentIndex(), 1);
+        QVERIFY(activated.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(menu && !menu->property("entranceAnimating").toBool(), 2000);
+        QCOMPARE(menu->geometry(), bounds);
+        QTest::keyClick(menu.data(), Qt::Key_Return);
+        QCOMPARE(combo.currentIndex(), 4);
+        QCOMPARE(activated.size(), 1);
+        QCOMPARE(activated.first().first().toInt(), 4);
+        QCOMPARE(textActivated.size(), 1);
+        QCOMPARE(textActivated.first().first().toString(), QStringLiteral("Next"));
+        QTRY_VERIFY_WITH_TIMEOUT(menu.isNull(), 2000);
+    }
+    void comboCanReopenBeforeOldPopupIsDeleted() {
+        Appearance::setOptions({});
+        QWidget host(nullptr, Qt::Tool | Qt::FramelessWindowHint);
+        host.setGeometry(80, 80, 240, 64);
+        GlassComboBox combo(&host);
+        combo.setGeometry(12, 12, 216, 40);
+        combo.addItems({"One", "Two", "Three"});
+        QSignalSpy activated(&combo, &QComboBox::activated);
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        const auto popup = [&] { return combo.findChild<SurfaceMenu *>("comboOptions"); };
+        combo.showPopup();
+        QPointer<SurfaceMenu> first = popup();
+        QVERIFY(first && first->isVisible());
+        const auto firstOwner = reinterpret_cast<HWND>(first->winId());
+        combo.showPopup();
+        QCOMPARE(popup(), first.data());
+        QCOMPARE(combo.findChildren<SurfaceMenu *>().size(), 1);
+        combo.hidePopup();
+        QVERIFY(!popup());
+        QVERIFY(!first || !first->isVisible());
+        QVERIFY(attachedShadows(firstOwner).isEmpty());
+        // Reopen in the same event turn, before the old menu's deferred deletion.
+        combo.showPopup();
+        QPointer<SurfaceMenu> second = popup();
+        QVERIFY(second && second != first && second->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(first.isNull(), 2000);
+        QVERIFY(second && second->isVisible());
+        QCOMPARE(popup(), second.data());
+        const auto secondOwner = reinterpret_cast<HWND>(second->winId());
+        QTest::keyClick(second.data(), Qt::Key_Down);
+        QTest::keyClick(second.data(), Qt::Key_Escape);
+        QCOMPARE(combo.currentIndex(), 0);
+        QVERIFY(activated.isEmpty());
+        QVERIFY(!popup());
+        QVERIFY(attachedShadows(secondOwner).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(second.isNull(), 2000);
+        QVERIFY(combo.findChildren<SurfaceMenu *>().isEmpty());
+        QVERIFY(!QApplication::activePopupWidget());
+    }
+
     void frozenToolbarHasOneFractionalCoverageMask() {
         Appearance::setOptions({true, false, false});
         GlassSurface surface;
@@ -1010,6 +1513,8 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     app.setStyle("Fusion");
+    QApplication::setEffectEnabled(Qt::UI_AnimateMenu, false);
+    QApplication::setEffectEnabled(Qt::UI_FadeMenu, false);
     GlassTests tests;
     return QTest::qExec(&tests, argc, argv);
 }

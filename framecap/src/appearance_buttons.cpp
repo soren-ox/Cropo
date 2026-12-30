@@ -1,17 +1,27 @@
 #include "appearance.h"
 #include "optics.h"
 #include "control_lens.h"
+#include <QAbstractItemModel>
+#include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QScreen>
 #include <QStyleOptionButton>
 #include <algorithm>
 #include <cmath>
 
+namespace {
+bool canSelect(const QPersistentModelIndex &index) {
+    return index.isValid() && index.flags().testFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+}
+} // namespace
+
 GlassComboBox::GlassComboBox(QWidget *parent) : QComboBox(parent) {
     timer_.setStep([this](double dt) {
         chevron_.advance(dt, Appearance::Motion::chevron);
-        if (chevron_.settled() || Appearance::options().reducedMotion) {
+        if (chevron_.settled() || Appearance::options().reducedMotion ||
+            Appearance::options().highContrast) {
             chevron_.value = chevron_.target;
             chevron_.velocity = 0;
             timer_.stop();
@@ -21,7 +31,7 @@ GlassComboBox::GlassComboBox(QWidget *parent) : QComboBox(parent) {
 }
 void GlassComboBox::openChevron(bool open) {
     chevron_.target = open ? 1 : 0;
-    if (Appearance::options().reducedMotion || !isVisible()) {
+    if (Appearance::options().reducedMotion || Appearance::options().highContrast || !isVisible()) {
         chevron_.value = chevron_.target;
         chevron_.velocity = 0;
         timer_.stop();
@@ -31,44 +41,64 @@ void GlassComboBox::openChevron(bool open) {
     update();
 }
 void GlassComboBox::showPopup() {
-    if (count() == 0) {
+    if (popup_ || !isEnabled() || count() == 0) {
         return;
     }
     if (isEditable() || count() > 16) {
+        opensAbove_ = false;
         QComboBox::showPopup();
         openChevron(true);
         return;
     }
     auto *popup = new SurfaceMenu(this);
+    popup_ = popup;
+    const QRect trigger(mapToGlobal(QPoint()), size());
     popup->setObjectName("comboOptions");
-    popup->setProperty("growthSource", QRect(mapToGlobal(QPoint()),size()));
+    popup->setProperty("growthSource", trigger);
     popup->setMinimumWidth(std::max(112, width()));
+    QAction *initial = nullptr;
     for (int i = 0; i < count(); ++i) {
-        auto *action = popup->addAction(itemIcon(i), itemText(i));
+        const QPersistentModelIndex index(model()->index(i, modelColumn(), rootModelIndex()));
+        auto *action = popup->addAction(itemIcon(i), itemText(i).replace("&", "&&"));
         action->setCheckable(true);
         action->setChecked(currentIndex() == i);
-        action->setEnabled(
-            model()->index(i, modelColumn(), rootModelIndex()).flags().testFlag(Qt::ItemIsEnabled));
-        connect(action, &QAction::triggered, this, [this, i] {
-            setCurrentIndex(i);
-            emit activated(i);
-            emit textActivated(itemText(i));
+        action->setEnabled(canSelect(index));
+        if (action->isEnabled() && action->isChecked()) initial = action;
+        connect(action, &QAction::triggered, this, [this, index] {
+            // A model may have changed while the popup was open.
+            if (index.model() != model() || index.parent() != rootModelIndex() ||
+                !canSelect(index)) return;
+            const auto row = index.row();
+            const auto text = itemText(row);
+            const QPointer<GlassComboBox> guard(this);
+            setCurrentIndex(row);
+            if (guard) emit activated(row);
+            if (guard) emit textActivated(text);
         });
     }
     connect(popup, &QMenu::aboutToHide, this, [this, popup] {
+        popup_.clear();
+        popup->setObjectName(QString());
         openChevron(false);
         popup->deleteLater();
     });
+    popup->ensurePolished();
+    const auto menuSize = popup->sizeHint().expandedTo(popup->minimumSize());
+    auto *monitor = QGuiApplication::screenAt(trigger.center());
+    const auto area = (monitor ? monitor : screen())->availableGeometry();
+    constexpr int gap = 12;
+    const int below = area.bottom() - trigger.bottom();
+    const int above = trigger.top() - area.top();
+    opensAbove_ = below < menuSize.height() + gap && above > below;
+    const int y = opensAbove_ ? trigger.top() - gap - menuSize.height() : trigger.bottom() + 1 + gap;
+    const int x = trigger.left() + (trigger.width() - menuSize.width()) / 2;
     openChevron(true);
-    popup->popup(mapToGlobal(QPoint(0, height() + 4)));
-    if (currentIndex() >= 0) {
-        popup->setActiveAction(popup->actions().at(currentIndex()));
-    }
+    popup->popup(QPoint(std::clamp(x, area.left(), std::max(area.left(), area.right() + 1 - menuSize.width())),
+                        std::clamp(y, area.top(), std::max(area.top(), area.bottom() + 1 - menuSize.height()))));
+    if (popup_ && initial) popup->setActiveAction(initial);
 }
 void GlassComboBox::hidePopup() {
-    if (auto *popup = findChild<SurfaceMenu *>("comboOptions")) {
-        popup->close();
-    }
+    if (popup_) popup_->close();
     QComboBox::hidePopup();
     openChevron(false);
 }
@@ -78,12 +108,15 @@ void GlassComboBox::paintEvent(QPaintEvent *event) {
         return;
     }
     QPainter p(this);
+    const double open = std::clamp(chevron_.value, 0., 1.);
+    const double pull = 4 * open * (1 - open) * Appearance::options().motion;
+    p.translate(0, (opensAbove_ ? -1. : 1.) * pull);
     const auto r = QRectF(rect()).adjusted(1, 1, -1, -1);
     p.save();
-    p.setOpacity(.68);
-    Appearance::drawGlass(p, r, r.height() / 2,
-                          chevron_.target > 0 ? Appearance::Glass::Accent
-                                              : Appearance::Glass::Clear);
+    p.setOpacity(.68 * (1 - open));
+    if (open < 1) Appearance::drawGlass(p, r, r.height() / 2, Appearance::Glass::Clear);
+    p.setOpacity(.68 * open);
+    if (open > 0) Appearance::drawGlass(p, r, r.height() / 2, Appearance::Glass::Accent);
     p.restore();
     p.setPen(QColor(Appearance::Design::ink));
     p.drawText(rect().adjusted(11, 0, -23, 0), Qt::AlignLeft | Qt::AlignVCenter,
@@ -286,7 +319,8 @@ class ButtonMotion : public QObject {
                             b->isChecked() ? QIcon::On : QIcon::Off);
             p.restore();
         }
-        p.setPen(QColor(Appearance::Design::ink));
+        p.setPen(QColor(b->window()->property("smokedGlass").toBool() ? "#f5f5f7"
+                                                                      : Appearance::Design::ink));
         p.drawText(textRect, Qt::AlignCenter | Qt::TextShowMnemonic, b->text());
     }
 

@@ -278,7 +278,7 @@ bool decodeHotkey(const QKeySequence &sequence, NativeHotkey *out, QString *erro
     *out = {mods, vk};
     return true;
 }
-HotkeyService::HotkeyService(QObject *p) : QObject(p) {
+HotkeyService::HotkeyService(QObject *p, Slot slot) : QObject(p), firstId_(int(slot)) {
     qApp->installNativeEventFilter(this);
 }
 HotkeyService::~HotkeyService() {
@@ -301,7 +301,7 @@ bool HotkeyService::replace(const QKeySequence &sequence, QString *error) {
     if (!decodeHotkey(sequence, &key, error)) {
         return false;
     }
-    const int next = id_ == 0x5F41 ? 0x5F42 : 0x5F41;
+    const int next = id_ == firstId_ ? firstId_ + 1 : firstId_;
     if (!RegisterHotKey(nullptr, next, key.modifiers | MOD_NOREPEAT, key.key)) {
         *error =
             QStringLiteral("快捷键 %1 注册失败，可能已被占用。%2")

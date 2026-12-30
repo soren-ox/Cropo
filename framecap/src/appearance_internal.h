@@ -7,10 +7,12 @@
 #include <cstdio>
 
 namespace Appearance::Detail {
+inline constexpr int dragMargin = 72;
 void registerSurface(QWidget *widget);
 void nativeBackdrop(QWidget *widget);
 void preparePatch(QWidget *widget);
-void releasePatch(QWidget *widget);
+void setMovingGlass(QWidget *widget, bool moving);
+void releasePatch(QWidget *widget, bool preserveBrightness = false);
 void drawSurface(QPainter &p, QWidget *widget, bool maskedFace = false);
 void paintSurface(QWidget *widget);
 void installHintFilter();
@@ -20,8 +22,8 @@ class EntranceEffect : public QGraphicsEffect {
   public:
     explicit EntranceEffect(QWidget *surface, QPointF origin = {0.5, 0.5})
         : QGraphicsEffect(surface), origin_(origin), menu_(qobject_cast<QMenu *>(surface)),
-          local_(!surface->isWindow()),stretch_(surface->objectName()=="comboOptions"),
-          anchored_(surface->property("growthSource").toRect().isValid()) {}
+          local_(!surface->isWindow()), stretch_(surface->objectName() == "comboOptions"),
+          anchor_(surface->property("growthSource").toRect()) {}
     ~EntranceEffect() override {
         if (profiling_) {
             for (const auto &frame : measurements_) {
@@ -33,6 +35,41 @@ class EntranceEffect : public QGraphicsEffect {
     void setProgress(double progress) {
         progress_ = std::clamp(progress, 0.0, 1.04);
         update();
+    }
+    bool isSelector() const { return stretch_; }
+    bool opensAbove() const { return origin_.y() > .5; }
+    double progress() const { return progress_; }
+    QRect anchor() const { return anchor_; }
+    // The window and its separate native shadow share one pivot and spring.
+    // Coordinates are logical for the widget and physical for the shadow DIB.
+    QTransform faceTransform(const QRectF &face, double scale = 1.) const {
+        const QPointF pivot = face.topLeft() +
+            QPointF(face.width() * origin_.x(), face.height() * origin_.y());
+        const double left = 1 - progress_;
+        const double motion = std::clamp(left, 0., 1.);
+        const bool anchored = menu_ || anchor_.isValid();
+        double shift = anchored ? motion * (.5 - origin_.y()) * -22. : 5 * motion;
+        double sx = 1 - .065 * left, sy = sx;
+        if (stretch_) {
+            // The mouth of the list starts narrower than its button. Keep the
+            // text on a single smooth transform while the neck stretches in
+            // the click-through shadow layer outside the popup's hit bounds.
+            const double start = std::clamp(.60 * anchor_.width() * scale /
+                                                std::max(1., face.width()), .28, .76);
+            sx = 1 - (1 - start) * motion * motion;
+            sy = 1 - .89 * motion;
+            const double pull = 4 * motion * (1 - motion);
+            shift = (opensAbove() ? -1. : 1.) * 4.5 * pull * pull;
+        } else if (anchored) {
+            const bool side = origin_.x() == 0 || origin_.x() == 1;
+            sx = 1 - (side ? .69 : .36) * left;
+            sy = 1 - (side ? .29 : menu_ ? .65 : .33) * left;
+        }
+        QTransform transform;
+        transform.translate(pivot.x(), pivot.y() + shift * scale);
+        transform.scale(sx, sy);
+        transform.translate(-pivot.x(), -pivot.y());
+        return transform;
     }
 
   protected:
@@ -53,40 +90,13 @@ class EntranceEffect : public QGraphicsEffect {
             return;
         }
         const auto size = QSizeF(pixmap.size()) / pixmap.devicePixelRatio();
-        const QPointF pivot =
-            sourceOffset_ + QPointF(size.width() * origin_.x(), size.height() * origin_.y());
-        const double left = 1 - progress_;
         painter->save();
         painter->setRenderHint(QPainter::SmoothPixmapTransform);
         if (local_) {
             painter->setOpacity(std::clamp(progress_, 0.0, 1.0));
         }
-        const double motion=std::clamp(left,0.,1.);
-        const double shift=menu_||anchored_ ? motion*(.5-origin_.y())*-22. : 5*motion;
-        painter->translate(pivot + QPointF(0,shift));
-        double sx=1-.065*left,sy=sx;
-        if(menu_||anchored_) {
-            const bool side=origin_.x()==0 || origin_.x()==1;
-            sx=1-(side?.69:stretch_?.25:.36)*left;
-            sy=1-(side?.29:stretch_?.84:menu_?.65:.33)*left;
-        }
-        painter->scale(sx,sy);
-        painter->translate(-pivot);
-        if(stretch_ && motion>.025) {
-            // Stretch the neck nearest the selector. All bands use common
-            // device-pixel boundaries and converge to the unwarped menu.
-            const int rows=std::max(1,int(size.height()/3));
-            for(int i=0;i<rows;++i){
-                double t=(i+.5)/rows;
-                if(origin_.y()>.5)t=1-t;
-                double inset=size.width()*.19*motion*std::exp(-t*7.);
-                int a=pixmap.height()*i/rows,b=pixmap.height()*(i+1)/rows;
-                double y=size.height()*i/rows;
-                painter->drawPixmap(QRectF(sourceOffset_.x()+inset,sourceOffset_.y()+y,
-                        size.width()-2*inset,size.height()/rows+.34),pixmap,
-                        QRectF(0,a,pixmap.width(),b-a));
-            }
-        } else painter->drawPixmap(sourceOffset_,pixmap);
+        painter->setWorldTransform(faceTransform(QRectF(sourceOffset_, size)), true);
+        painter->drawPixmap(sourceOffset_, pixmap);
         painter->restore();
         if (profiling_) {
             measurements_.append(
@@ -108,7 +118,8 @@ class EntranceEffect : public QGraphicsEffect {
     QPixmap snapshot_;
     QPoint sourceOffset_;
     QPointF origin_;
-    bool menu_, local_, stretch_, anchored_;
+    bool menu_, local_, stretch_;
+    QRect anchor_;
     double progress_ = 1;
 };
 } // namespace Appearance::Detail

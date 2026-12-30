@@ -19,15 +19,13 @@
 #include <dwmapi.h>
 
 namespace {
-// Read only the rectangle behind our own card. For an already visible
-// window, exclude it just for the synchronous GDI copy. Keep pre-existing
-// display affinity (e.g. recording controls) untouched.
 struct Region {
     HWND id;
     QPoint origin;
     QSize pixels;
     double scale;
     bool floating;
+    bool smoked;
 };
 Region describe(QWidget *w) {
     const QRect placement = w->geometry();
@@ -36,31 +34,225 @@ Region describe(QWidget *w) {
     const auto anchor = screen ? screen->geometry().topLeft() : QPoint();
     const double dpr = w->devicePixelRatioF();
     return {reinterpret_cast<HWND>(w->internalWinId()), anchor + (placement.topLeft() - anchor)*dpr,
-            w->size()*dpr, dpr, w->objectName() != "alpinePanel"};
+            w->size()*dpr, dpr, w->objectName() != "alpinePanel",
+            w->property("smokedGlass").toBool()};
 }
 
-QImage backdropPatch(const Region &region, bool live) {
+struct Readback {
+    HBITMAP bitmap = nullptr;
+    void *bits = nullptr;
+    QSize size;
+    Readback() = default;
+    Readback(const Readback &) = delete;
+    Readback &operator=(const Readback &) = delete;
+    ~Readback() { clear(); }
+
+    void clear() {
+        if (bitmap) DeleteObject(bitmap);
+        bitmap = nullptr;
+        bits = nullptr;
+    }
+
+    bool prepare(HDC dc, QSize pixels) {
+        if (bitmap && size == pixels) return true;
+        clear();
+        size = pixels;
+        BITMAPINFO info{};
+        auto &header = info.bmiHeader;
+        header.biSize = sizeof(header);
+        header.biWidth = size.width();
+        header.biHeight = -size.height();
+        header.biPlanes = 1;
+        header.biBitCount = 32;
+        header.biCompression = BI_RGB;
+        bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        return bitmap && bits;
+    }
+
+    QImage copy(QRect crop) const {
+        return QImage(static_cast<const uchar *>(bits), size.width(), size.height(),
+                      QImage::Format_RGB32).copy(crop);
+    }
+};
+
+struct Grid {
+    QSize pixels;
+    double scale, sigma;
+};
+Grid cardGrid(const Region &r, bool preview) {
+    const double density = preview ? .38 : (r.floating ? .45 : .58);
+    const double budget = preview ? 45000. : 150000.;
+    const double ratio = std::min({1., density / r.scale,
+        std::sqrt(budget / (r.pixels.width() * double(r.pixels.height())))});
+    auto size = (r.pixels * ratio).expandedTo(QSize(1,1));
+    if (double(size.width()) * size.height() > budget) {
+        size = QSize(std::max(1, qFloor(r.pixels.width()*ratio)),
+                     std::max(1, qFloor(r.pixels.height()*ratio)));
+    }
+    return {size, r.scale * ratio, r.floating ? 10.25 : 3.};
+}
+
+// Retain a single surface in physical desktop coordinates. No other window
+// can overwrite its contents, even when a menu pops up during a drag.
+struct GlassTile {
+    Optics::CardTexture texture;
+    Readback buffer;
+    QRect bounds;
+    HMONITOR monitor = nullptr;
+    QElapsedTimer age;
+    bool moving = false, gpu = false;
+    int period = 16;
+    QPointF light{.28,.12};
+    QElapsedTimer lightTime;
+    QRect lastArea;
+    QImage lastProbe;
+    int stable = 0;
+
+    // Compare the same desktop locations across two fresh captures. Sampling
+    // the interior avoids the moving refraction and highlight at the rim.
+    // This affects only when to recapture, never which crop we display.
+    void observe(const QImage &image, QRect face) {
+        if (!moving) return;
+        // With no movement even a small change near a corner is meaningful.
+        if (lastArea == face) {
+            stable = lastProbe == image ? std::min(3,stable+1) : 0;
+            lastProbe = image;
+            return;
+        }
+        bool quiet = lastProbe.size() == image.size() && lastArea.size() == face.size();
+        const auto delta = face.topLeft() - lastArea.topLeft();
+        const int w = image.width(), h = image.height();
+        const double offsetX = double(delta.x()) * w / face.width();
+        const double offsetY = double(delta.y()) * h / face.height();
+        const int dx = qRound(offsetX), dy = qRound(offsetY);
+        const int nx = offsetX < dx ? -1 : 1, ny = offsetY < dy ? -1 : 1;
+        const QRect inner = image.rect().adjusted(w/6,h/6,-w/6,-h/6);
+        const QRect common = inner.intersected(inner.translated(-dx,-dy));
+        if (common.width() < w/3 || common.height() < h/3 || w < 12 || h < 12) quiet = false;
+        int changed = 0;
+        for (int y = common.top(); quiet && y <= common.bottom(); y += std::max(1,h/16)) {
+            for (int x = common.left(); x <= common.right(); x += std::max(1,w/22)) {
+                const auto a = image.pixel(x,y);
+                const auto b = lastProbe.pixel(x+dx,y+dy);
+                // At fractional offsets a stationary edge falls between
+                // texels. Ignore differences inside that local range.
+                const auto c = lastProbe.pixel(x+dx+nx,y+dy);
+                const auto d = lastProbe.pixel(x+dx,y+dy+ny);
+                const auto outside = [=](int shift) {
+                    const auto channel = [shift](QRgb v) { return int((v >> shift) & 255); };
+                    const auto [lo,hi] = std::minmax({channel(b),channel(c),channel(d)});
+                    return channel(a) < lo-4 || channel(a) > hi+4;
+                };
+                if ((outside(0) || outside(8) || outside(16)) && ++changed >= 3) {
+                    quiet = false;
+                    break;
+                }
+            }
+        }
+        stable = quiet ? std::min(3,stable+1) : 0;
+        lastProbe = image;
+        lastArea = face;
+    }
+
+    int samplePeriod() const {
+        if (!gpu) return 50;
+        return stable >= 3 ? 48 : period;
+    }
+
+    QImage crop(const Region &region, QRect face) {
+        const auto content = face.translated(-bounds.topLeft());
+        if (!gpu) return buffer.copy(content);
+        const auto grid = cardGrid(region, false);
+        POINT pointer{};
+        const auto motion = Appearance::options().motion;
+        const QPointF resting(.28,.12);
+        auto aim = resting;
+        if (motion > 0 && GetCursorPos(&pointer)) {
+            const QPoint local = QPoint(pointer.x, pointer.y) - face.topLeft();
+            if (QRect(QPoint(),face.size()).contains(local)) {
+                const QPointF point(double(local.x()) / face.width(), double(local.y()) / face.height());
+                aim += (point - resting) * motion;
+            }
+        }
+        // Give the reflection the same response time at different refresh
+        // rates. Clamp a wake from idle so the first sample cannot snap.
+        const double ms = lightTime.isValid() ? std::clamp(lightTime.nsecsElapsed()/1e6,1.,24.) : 12.;
+        lightTime.start();
+        if (motion <= 0 || (aim-light).manhattanLength() < .001)
+            light = aim;
+        else
+            light += (aim - light) * (1. - std::exp(-ms/28.));
+        return texture.render(content,grid.pixels,Appearance::radius*grid.scale,
+                              grid.sigma*grid.scale,light);
+    }
+};
+std::shared_ptr<GlassTile> surfaceTile(QWidget *w, bool moving) {
+    const char *key = moving ? "dragTile" : "cardTile";
+    auto tile = w->property(key).value<std::shared_ptr<GlassTile>>();
+    if (!tile) {
+        tile = std::make_shared<GlassTile>();
+        tile->moving = moving;
+        if (w->property("glassLight").isValid())
+            tile->light = w->property("glassLight").toPointF();
+        w->setProperty(key,QVariant::fromValue(tile));
+    }
+    const double refresh = w->screen() ? w->screen()->refreshRate() : 60.;
+    tile->period = qRound(1000. / std::clamp(refresh, 60., moving ? 80. : 120.));
+    return tile;
+}
+
+bool copyDesktop(HDC dc, HDC desktop, HWND window, bool live, const QRect &area) {
+    DWORD prior = 0;
+    constexpr DWORD exclude = 0x11;
+    if (live && (!GetWindowDisplayAffinity(window,&prior) || prior != WDA_NONE ||
+                 !SetWindowDisplayAffinity(window,exclude))) return false;
+    // Never wait for a shader, a frame fence or a map while excluded. Using
+    // CAPTUREBLT here can make the hardware pointer flash on every read.
+    const bool copied = BitBlt(dc,0,0,area.width(),area.height(),desktop,
+                               area.x(),area.y(),SRCCOPY);
+    if (live && !SetWindowDisplayAffinity(window,prior)) {
+        SetWindowDisplayAffinity(window,WDA_NONE);
+        return false;
+    }
+    return copied;
+}
+
+// Exclude only our own window for the synchronous copy. Keep pre-existing
+// display affinity (e.g. recording controls) untouched.
+QImage backdropPatch(const Region &region, bool live, GlassTile *tile = nullptr) {
     const HWND h = region.id;
     DWORD pid = 0;
     if (!h || !GetWindowThreadProcessId(h, &pid) || pid != GetCurrentProcessId()) return {};
     if (live != bool(IsWindowVisible(h))) {
         return {};
     }
+    QRect face(region.origin, region.pixels);
+    constexpr qint64 maxPixels = 2900000;
+    if (face.width() < 2 || face.height() < 2 ||
+        qint64(face.width()) * face.height() > maxPixels) return {};
+    int pad = tile && tile->moving ? qRound(Appearance::Detail::dragMargin * region.scale) : 0;
+    if (qint64(face.width() + 2 * pad) * (face.height() + 2 * pad) > maxPixels) pad = 0;
+    HMONITOR monitor = nullptr;
     if (live) {
         if (IsIconic(h) || QOperatingSystemVersion::current().microVersion() < 19041) {
             return {};
         }
         RECT box{};
-        if (!GetWindowRect(h, &box)) {
+        if (!GetWindowRect(h, &box) || std::abs(box.right-box.left-face.width()) > 1 ||
+            std::abs(box.bottom-box.top-face.height()) > 1) {
             return {};
         }
+        face.moveTopLeft(QPoint(box.left, box.top));
+        DWORD affinity = 0;
+        if (!GetWindowDisplayAffinity(h,&affinity) || affinity != WDA_NONE) return {};
+        const RECT padded{box.left-pad,box.top-pad,box.right+pad,box.bottom+pad};
         // Don't reflect a popup or another foreground app into the card.
         for (HWND above = GetWindow(h, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV)) {
             if (!IsWindowVisible(above) || IsIconic(above)) {
                 continue;
             }
             RECT r{}, intersection{};
-            if (!GetWindowRect(above, &r) || !IntersectRect(&intersection, &r, &box)) {
+            if (!GetWindowRect(above, &r) || !IntersectRect(&intersection, &r, &padded)) {
                 continue;
             }
             DWORD cloaked = 0;
@@ -71,77 +263,78 @@ QImage backdropPatch(const Region &region, bool live) {
             if (GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TRANSPARENT) {
                 continue;
             }
-            return {};
+            if (IntersectRect(&intersection, &r, &box)) return {};
+            // A popup in the margin must not become part of a future crop.
+            pad = 0;
+        }
+        if (tile && tile->moving) {
+            monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+            if (tile->monitor == monitor && tile->bounds.contains(face) &&
+                tile->age.isValid() && tile->age.elapsed() < tile->samplePeriod()) {
+                const auto cached = tile->crop(region, face);
+                if (!cached.isNull()) return cached;
+            }
         }
     }
-    POINT pos{region.origin.x(), region.origin.y()};
-    const int width=region.pixels.width(), height=region.pixels.height();
-    if (live) {
-        RECT actual{};
-        if (!GetWindowRect(h,&actual) || std::abs(actual.right-actual.left-width)>1 ||
-            std::abs(actual.bottom-actual.top-height)>1) return {};
-        pos={actual.left,actual.top};
-    }
-    if (width < 2 || height < 2 || qint64(width) * height > 2900000) {
-        return {};
-    }
+    const QRect area = face.adjusted(-pad,-pad,pad,pad);
     HDC desktopDC = GetDC(nullptr);
     if (!desktopDC) {
         return {};
     }
-    HDC dc = CreateCompatibleDC(desktopDC);
-    BITMAPINFO info{};
-    auto &header = info.bmiHeader;
-    header.biSize = sizeof(header);
-    header.biWidth = width;
-    header.biHeight = -height;
-    header.biPlanes = 1;
-    header.biBitCount = 32;
-    header.biCompression = BI_RGB;
-    void *bits = nullptr;
-    HBITMAP dib = CreateDIBSection(desktopDC, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    QImage img;
-    if (dc && dib && bits) {
-        auto old = SelectObject(dc, dib);
-        if (old && old != HGDI_ERROR) {
-            DWORD prior = 0;
-            constexpr DWORD exclude = 0x11;
-            bool scoped = live && GetWindowDisplayAffinity(h, &prior) && prior == WDA_NONE &&
-                          SetWindowDisplayAffinity(h, exclude);
-            // DWM already composes the desktop. CAPTUREBLT can flash the
-            // hardware pointer on repeated reads. Leave actual captures alone.
-            bool copied = (!live || scoped) && BitBlt(dc, 0, 0, width, height, desktopDC, pos.x,
-                                                      pos.y, SRCCOPY);
-            if (scoped) {
-                if (!SetWindowDisplayAffinity(h, prior)) {
-                    SetWindowDisplayAffinity(h, WDA_NONE);
-                    copied = false;
+    if (tile) {
+        tile->age.start();
+        tile->bounds = area;
+        tile->monitor = monitor;
+        tile->gpu = false;
+        // Capture straight into a BGRA DXGI surface and sample that same
+        // texture with the lens shader. The software DIB is a fallback only.
+        if (auto dc = tile->texture.beginCopy(area.size())) {
+            const bool copied = copyDesktop(dc,desktopDC,h,live,area);
+            const bool released = tile->texture.endCopy();
+            if (copied && released) {
+                tile->gpu = true;
+                auto frame = tile->crop(region,face);
+                if (!frame.isNull()) {
+                    ReleaseDC(nullptr,desktopDC);
+                    tile->buffer.clear();
+                    tile->observe(frame,face);
+                    return frame;
                 }
+                tile->gpu = false;
             }
-            if (copied) {
+        }
+    }
+    HDC dc = CreateCompatibleDC(desktopDC);
+    Readback once;
+    auto &buffer = tile ? tile->buffer : once;
+    QImage img;
+    if (dc && buffer.prepare(desktopDC, area.size())) {
+        auto old = SelectObject(dc, buffer.bitmap);
+        if (old && old != HGDI_ERROR) {
+            if (copyDesktop(dc,desktopDC,h,live,area)) {
                 GdiFlush();
-                img = QImage(static_cast<const uchar *>(bits), width, height, QImage::Format_RGB32)
-                          .copy();
+                img = buffer.copy(face.translated(-area.topLeft()));
             }
         }
         if (old && old != HGDI_ERROR) {
             SelectObject(dc, old);
         }
     }
-    if (dib) {
-        DeleteObject(dib);
-    }
     if (dc) {
         DeleteDC(dc);
     }
     ReleaseDC(nullptr, desktopDC);
+    if (tile) {
+        if (img.isNull()) tile->age.invalidate();
+        else tile->age.start();
+    }
     return img;
 }
 
 // Only material pixels enter the lens. Text, artwork and focus rings
 // are drawn after this pass, in the widget's own coordinate space.
 QImage cardFace(const QImage &refracted, QSize pixels, double scale, double transparency,
-                bool window, bool floating = false) {
+                bool window, bool floating = false, bool smoked = false) {
     QImage plate(pixels, QImage::Format_ARGB32_Premultiplied);
     if (plate.isNull()) {
         return {};
@@ -155,20 +348,54 @@ QImage cardFace(const QImage &refracted, QSize pixels, double scale, double tran
     paint.setPen(Qt::NoPen);
     // Never overpaint the whole HWND with an almost opaque copy of an old frame.
     // Direct transmission follows the compositor even between background samples.
-    const double transmission = (window ? (floating ? .40 : .37) : .15) * transparency;
+    const bool launcher = window && !floating;
+    const double transmission = (launcher ? .38 : window ? .40 : .15) * transparency;
+    const double coverage = launcher ? .96 : window ? .90 : 1.;
+    const auto tint = smoked ? QColor(40,40,42) : QColor(255,255,255);
     if (transparency > 0 && !refracted.isNull()) {
         paint.setRenderHint(QPainter::SmoothPixmapTransform);
-        paint.setOpacity(window ? (floating ? .90 : .82) : 1.);
+        paint.setOpacity(coverage);
         paint.drawImage(bounds, refracted);
         paint.setOpacity(1);
-        paint.fillRect(bounds, QColor(255,255,255,qRound(255*(1-transmission))));
+        auto wash = tint;
+        wash.setAlpha(qRound(255*(1-transmission)));
+        paint.fillRect(bounds, wash);
     } else {
-        // Without a filtered backdrop keep foreground text legible, especially
-        // in floating menus. Full glass replaces this temporary tint on publish.
-        const int transmission=window ? (floating ? 50 : 91) : 12;
-        paint.fillRect(bounds, QColor(252,252,253,255-qRound(transmission*transparency)));
+        // Keep the same coverage while a first or replacement sample is missing.
+        const int through = window ? qRound(255 * transmission * (1. - coverage))
+                                   : qRound(12 * transparency);
+        auto base = smoked ? tint : QColor(252,252,253);
+        base.setAlpha(255-through);
+        paint.fillRect(bounds, base);
     }
-    if (window && transparency>0) {
+    if (launcher && transparency > 0) {
+        // Reflect the actual edge colours. A single rounded contour keeps the
+        // highlights continuous at the transition between sides and corners.
+        paint.setBrush(Qt::NoBrush);
+        paint.setOpacity(transparency);
+        if (!refracted.isNull()) {
+            QBrush reflection(refracted);
+            reflection.setTransform(QTransform::fromScale(
+                bounds.width() / refracted.deviceIndependentSize().width(),
+                bounds.height() / refracted.deviceIndependentSize().height()));
+            paint.setCompositionMode(smoked ? QPainter::CompositionMode_Screen
+                                            : QPainter::CompositionMode_Multiply);
+            paint.setOpacity((smoked ? .29 : .22) * transparency);
+            paint.setPen(QPen(reflection, 3.2 * scale));
+            paint.drawRoundedRect(bounds, r, r);
+            paint.setCompositionMode(QPainter::CompositionMode_SourceOver);
+            paint.setOpacity(transparency);
+        }
+        QLinearGradient light(bounds.topLeft(), bounds.bottomRight());
+        light.setColorAt(0., smoked ? QColor(210,223,243,108) : QColor(188,210,235,62));
+        light.setColorAt(.28, smoked ? QColor(175,192,212,12) : QColor(160,185,210,10));
+        light.setColorAt(.50, QColor(138,158,183,0));
+        light.setColorAt(.79, smoked ? QColor(167,181,201,30) : QColor(80,95,115,16));
+        light.setColorAt(1., smoked ? QColor(221,228,239,90) : QColor(75,88,108,36));
+        paint.setPen(QPen(light, 1.85 * scale));
+        paint.drawRoundedRect(bounds, r, r);
+        paint.setOpacity(1.);
+    } else if (window && transparency>0) {
         QLinearGradient light(0,0,pixels.width()*.32,pixels.height());
         light.setColorAt(0,QColor(255,255,255,36));
         light.setColorAt(.55,QColor(255,255,255,0));
@@ -214,13 +441,33 @@ QImage cardFace(const QImage &refracted, QSize pixels, double scale, double tran
 }
 } // namespace
 namespace Appearance::Detail {
-void releasePatch(QWidget *w) {
+void releasePatch(QWidget *w, bool preserveBrightness) {
+    const auto edge = preserveBrightness ? w->property("liquidEdge").value<QImage>() : QImage();
     w->setProperty("patchEpoch",w->property("patchEpoch").toUInt()+1);
     w->setProperty("glassFingerprint", QVariant());
-    for (const auto *key : {"liquidEdge", "liquidSource", "liquidGeometry", "liquidLevel",
-                            "busyBackdrop", "gpuEdge", "liquidPlate", "gpuSelection"}) {
+    for (const auto *key : {"dragTile", "cardTile", "glassLight", "dragFrameTime", "liquidEdge", "liquidSource",
+                            "liquidGeometry", "liquidLevel", "busyBackdrop", "gpuEdge",
+                            "liquidPlate", "gpuSelection"}) {
         w->setProperty(key, QVariant());
     }
+    if (edge.isNull()) return;
+
+    // A plain white placeholder flashes on dark desktops. Keep only a single
+    // brightness value, never any text, shapes or hue from the previous position.
+    // The compositor still transmits the desktop at the current position.
+    int sum = 0;
+    for (int y = 1; y < 16; y += 2)
+        for (int x = 1; x < 16; x += 2)
+            sum += qGray(edge.pixel(x * edge.width() / 16, y * edge.height() / 16));
+    const int gray = (sum + 32) / 64;
+    QImage tone(1, 1, QImage::Format_RGB32);
+    tone.fill(qRgb(gray, gray, gray));
+    const auto scale = w->devicePixelRatioF();
+    const auto transmission = options().transparency;
+    w->setProperty("plateTransparency", transmission);
+    w->setProperty("liquidPlate", cardFace(tone, w->size() * scale, scale, transmission,
+                                          true, w->objectName() != "alpinePanel",
+                                          w->property("smokedGlass").toBool()));
 }
 void nativeBackdrop(QWidget *w) {
     if (!w->isWindow() || !w->testAttribute(Qt::WA_WState_Created)) {
@@ -259,19 +506,26 @@ struct PlateResult {
     quint64 fingerprint=0;
     bool gpu=false;
 };
-PlateResult process(const Region &r,const QImage &photo,quint64 previous,bool hasPrevious) {
+PlateResult process(const Region &r,const QImage &photo,quint64 previous,bool hasPrevious,
+                    bool moving=false, bool filtered=false) {
     PlateResult frame;
     if(photo.isNull() || r.pixels.isEmpty())return frame;
-    frame.fingerprint=qHashBits(photo.constBits(),photo.sizeInBytes());
-    if(hasPrevious && frame.fingerprint==previous)return frame;
     // A low-pass sample should not pay for 32 taps per physical display pixel.
     // Keep full-resolution glyphs, contour and coverage in the compositor.
-    const double sampling=std::min({1.,(r.floating?.45:.58)/r.scale,
-                                 std::sqrt(150000./(r.pixels.width()*double(r.pixels.height())))});
-    const double grid=r.scale*sampling;
-    const auto size=r.pixels*sampling;
-    const double sigma=r.floating?10.25:3.;
-    frame.edge=Optics::render(photo,photo.rect(),size,Appearance::radius*grid,true,&frame.gpu,
+    if (filtered) {
+        frame.gpu = true;
+        frame.fingerprint = qHashBits(photo.constBits(), photo.sizeInBytes());
+        if (!hasPrevious || frame.fingerprint != previous) frame.edge = photo;
+        return frame;
+    }
+    const auto [size,grid,sigma] = cardGrid(r, moving);
+    // During a drag only the preview grid needs hashing. The normal path
+    // checks the original image first so an idle surface can skip scaling.
+    const auto input = moving ? photo.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                              : photo;
+    frame.fingerprint=qHashBits(input.constBits(),input.sizeInBytes());
+    if(hasPrevious && frame.fingerprint==previous)return frame;
+    frame.edge=Optics::render(input,input.rect(),size,Appearance::radius*grid,true,&frame.gpu,
                     Optics::Backend::Software,
                     Optics::Profile::Card,grid*sigma/3.);
     return frame;
@@ -297,19 +551,68 @@ QThreadPool *renderLane(){
     }();
     return pool;
 }
-void requestFrame(QWidget *w,QTimer *clock, bool beforeShow=false) {
-    const double transmission=options().transparency;
-    if(!w->isVisible() || transmission<=0 || w->property("movingGlass").toBool() ||
-       w->property("captureExcluded").toBool())return;
-    if(w->isMinimized()){clock->start(150);return;}
-    if(w->property("patchPending").toBool())return;
-    // Let controls and pins drag without competing with synchronous GDI
-    // readbacks. A newly opened popup still needs its first backdrop.
-    if (w->property("liquidGeometry").isValid() &&
-        ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) {
-        clock->start(32);
+void dragFrame(QWidget *w, QTimer *clock) {
+    const auto region = describe(w);
+    const auto geometry = w->geometry();
+    const auto epoch = w->property("patchEpoch").toUInt();
+    const auto previous = w->property("glassFingerprint");
+    const QPointer<QWidget> guard(w);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    // A hide or exit can drop the window's reference during a native read.
+    const auto tile = surfaceTile(w,true);
+    const auto photo = backdropPatch(region, true, tile.get());
+    if (!guard || epoch != w->property("patchEpoch").toUInt() || !w->isVisible() ||
+        w->property("captureExcluded").toBool() || options().transparency <= 0) return;
+    if (geometry != w->geometry() || region.scale != w->devicePixelRatioF() ||
+        region.id != reinterpret_cast<HWND>(w->internalWinId())) {
+        w->setProperty("dragTile", QVariant());
+        clock->start(1);
         return;
     }
+    // Finish the bounded preview and submit the paint on this tick. An
+    // asynchronous job would be stale by the next position change.
+    auto frame = process(region, photo, previous.toULongLong(), previous.isValid(), true, tile->gpu);
+    if (!frame.edge.isNull()) {
+        frame.transmission = options().transparency;
+        frame.plate = cardFace(frame.edge, region.pixels, region.scale, frame.transmission,
+                               true, region.floating, region.smoked);
+        publish(w, frame);
+        w->repaint();
+    } else if (!photo.isNull() && previous.isValid() &&
+               frame.fingerprint == previous.toULongLong()) {
+        w->setProperty("liquidGeometry", geometry);
+    } else {
+        w->setProperty("dragTile", QVariant());
+        const auto last = w->property("liquidGeometry").toRect();
+        if (last.isValid() && last != geometry) {
+            releasePatch(w, true);
+            w->repaint();
+        }
+    }
+    if (!guard || !w->isVisible() || !w->property("movingGlass").toBool() ||
+        options().transparency <= 0) return;
+    w->setProperty("dragFrameTime", QVariant::fromValue(elapsed));
+    // Refresh the background even during a stationary hold.
+    const int period = tile->samplePeriod();
+    const int next = photo.isNull() ? 32 : std::max(1, period - int(tile->age.elapsed()));
+    if (!clock->isActive() || clock->remainingTime() > next) clock->start(next);
+}
+
+void requestFrame(QWidget *w,QTimer *clock, bool beforeShow=false) {
+    const double transmission=options().transparency;
+    if(!w->isVisible() || transmission<=0 ||
+       w->property("captureExcluded").toBool()){
+        w->setProperty("dragTile",QVariant());
+        w->setProperty("cardTile",QVariant());
+        return;
+    }
+    if(w->isMinimized()){clock->start(150);return;}
+    if (w->property("movingGlass").toBool()) {
+        if (!beforeShow) dragFrame(w, clock);
+        return;
+    }
+    if (w->property("patchPending").toBool()) return;
     const auto region=describe(w);
     const auto geometry=w->geometry();
     const auto epoch=w->property("patchEpoch").toUInt();
@@ -321,10 +624,13 @@ void requestFrame(QWidget *w,QTimer *clock, bool beforeShow=false) {
     elapsed.start();
     const QPointer<QWidget> guard(w);
     w->setProperty("patchPending",true);
-    const auto photo=backdropPatch(region,!beforeShow);
+    const auto tile = surfaceTile(w,false);
+    const auto photo=backdropPatch(region,!beforeShow,tile.get());
+    const bool filtered = tile->gpu;
+    const int framePeriod = filtered ? tile->period : 16;
     if (!guard) return;
     if (photo.isNull() || !w->isVisible() || epoch!=w->property("patchEpoch").toUInt() ||
-        geometry!=w->geometry() || w->property("movingGlass").toBool()) {
+        geometry!=w->geometry()) {
         w->setProperty("patchPending",false);
         if (!w->isVisible() || options().transparency<=0 || w->property("movingGlass").toBool())return;
         if (!photo.isNull()) { clock->start(24); return; }
@@ -341,32 +647,62 @@ void requestFrame(QWidget *w,QTimer *clock, bool beforeShow=false) {
         const auto result=watch->result();
         watch->deleteLater();
         w->setProperty("patchPending",false);
-        if(!w->isVisible() || options().transparency<=0 || w->property("movingGlass").toBool())return;
+        if (!w->isVisible() || options().transparency <= 0 ||
+            w->property("captureExcluded").toBool()) return;
+        const bool moving = w->property("movingGlass").toBool();
         if(epoch!=w->property("patchEpoch").toUInt() || geometry!=w->geometry()
                || region.scale!=w->devicePixelRatioF() ||
                region.id!=reinterpret_cast<HWND>(w->internalWinId())) {
-            if (!clock->isActive()) clock->start(16);
+            if (!moving && !clock->isActive()) clock->start(16);
             return;
         }
         const bool changed=!result.edge.isNull();
         if(changed) {publish(w,result); w->update();}
-        const int idle=changed?0:std::min(5,clock->property("idle").toInt()+1);
+        // A duplicate is expected when a display refreshes faster than a
+        // video. Only slow down after a run of identical material frames.
+        const int idle=changed?0:std::min(9,clock->property("idle").toInt()+1);
         clock->setProperty("idle",idle);
-        const int period= 16+idle*11;
+        const int period=framePeriod+std::max(0,idle-4)*11;
         clock->start(std::max(1,period-int(elapsed.elapsed())));
     });
     // One job per window, serialized across windows. The worker owns no QWidget.
-    // Capture only on demand and restore display affinity before doing optics.
-    watch->setFuture(QtConcurrent::run(renderLane(),[region,previous,valid,photo,transmission]{
-        auto frame = process(region,photo,previous.toULongLong(),valid);
+    // The GPU has already filtered its sample. On software the same job
+    // computes refraction before finishing the full-resolution plate.
+    watch->setFuture(QtConcurrent::run(renderLane(),[region,previous,valid,photo,transmission,filtered]{
+        auto frame = process(region,photo,previous.toULongLong(),valid,false,filtered);
         if (!frame.edge.isNull()) {
             frame.transmission = transmission;
             frame.plate = cardFace(frame.edge, region.pixels, region.scale, transmission, true,
-                                   region.floating);
+                                   region.floating, region.smoked);
         }
         return frame;
     }));
 }
+}
+void setMovingGlass(QWidget *w, bool moving) {
+    auto *clock = w->findChild<QTimer *>("cardRefresh", Qt::FindDirectChildrenOnly);
+    const auto last = w->property("liquidGeometry").toRect();
+    // Mouse-up can beat the queued preview. Finish the final crop before
+    // retiring the tile, including when the new position is obscured.
+    if (!moving && w->property("movingGlass").toBool() && clock && w->isVisible() &&
+        last.isValid() && last != w->geometry()) {
+        const QPointer<QWidget> guard(w);
+        requestFrame(w, clock);
+        if (!guard) return;
+    }
+    // An earlier worker must not win a reversal back to the same position.
+    w->setProperty("patchEpoch", w->property("patchEpoch").toUInt() + 1);
+    if (const auto old = w->property(moving ? "cardTile" : "dragTile").value<std::shared_ptr<GlassTile>>())
+        w->setProperty("glassLight", old->light);
+    w->setProperty("movingGlass", moving);
+    if (clock) clock->setProperty("idle",0);
+    if (moving) w->setProperty("cardTile", QVariant());
+    w->setProperty("dragFrameTime", QVariant());
+    if (!moving) {
+        w->setProperty("dragTile", QVariant());
+        w->setProperty("glassFingerprint", QVariant());
+    }
+    if (clock && w->isVisible() && options().transparency > 0) clock->start(0);
 }
 void preparePatch(QWidget *w) {
     releasePatch(w);
@@ -407,10 +743,11 @@ void preparePatch(QWidget *w) {
     clock->setProperty("idle",0);
     clock->setProperty("retries",0);
     if(options().transparency<=0)return;
+    Optics::CardTexture::warmUp();
     // QDialog has chosen its position, but the native window is still hidden.
     // Start the first refraction alongside the initial paint. No affinity
     // changes are needed until the first live refresh of the visible card.
-    if (!fixture && w->objectName()=="alpinePanel" && w->isVisible() &&
+    if (!fixture && qobject_cast<RoundedDialog *>(w) && w->isVisible() &&
         w->internalWinId() && !IsWindowVisible(reinterpret_cast<HWND>(w->internalWinId()))) {
         requestFrame(w,clock,true);
     } else {
@@ -428,7 +765,8 @@ void drawSurface(QPainter &p, QWidget *w, bool maskedFace) {
     if (plate.isNull() || plate.size() != pixels || plate.devicePixelRatio() != scale ||
         w->property("plateTransparency").toDouble() != options().transparency) {
         plate = cardFace(w->property("liquidEdge").value<QImage>(), pixels, scale,
-                         options().transparency, w->isWindow(), w->objectName()!="alpinePanel");
+                         options().transparency, w->isWindow(), w->objectName()!="alpinePanel",
+                         w->property("smokedGlass").toBool());
         w->setProperty("plateTransparency", options().transparency);
         w->setProperty("liquidPlate", plate);
     }
@@ -668,7 +1006,7 @@ void GlassSurface::updateGlassFace() {
     const QSize pixels(qCeil(width() * dpr), qCeil(height() * dpr));
     bool gpu = false;
     auto layer = Optics::render(backdrop_, backdropContent_, pixels, Appearance::radius * dpr, true,
-                                &gpu, Optics::Backend::Software, Optics::Profile::Card, dpr);
+                                &gpu, Optics::Backend::Warm, Optics::Profile::Card, dpr);
     setProperty("gpuBackdrop", gpu);
     const double transmission = Appearance::options().transparency;
     glassFace_ = cardFace(layer, pixels, dpr, transmission, false);

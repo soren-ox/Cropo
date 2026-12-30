@@ -62,7 +62,9 @@ bool decodeHotkey(const QKeySequence &sequence, NativeHotkey *result, QString *e
 class HotkeyService : public QObject, public QAbstractNativeEventFilter {
     Q_OBJECT
   public:
-    explicit HotkeyService(QObject *parent = nullptr);
+    // Each thread hotkey needs its own pair of IDs for atomic replacement.
+    enum class Slot { Capture = 0x5F41, History = 0x5F43 };
+    explicit HotkeyService(QObject *parent = nullptr, Slot slot = Slot::Capture);
     ~HotkeyService() override;
     bool replace(const QKeySequence &sequence, QString *error);
     void release();
@@ -77,6 +79,7 @@ class HotkeyService : public QObject, public QAbstractNativeEventFilter {
     void activated();
 
   private:
+    const int firstId_;
     int id_ = 0;
     QKeySequence sequence_;
 };

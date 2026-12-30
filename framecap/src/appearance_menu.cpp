@@ -3,6 +3,8 @@
 #include <QPaintEvent>
 #include <QPainterPath>
 #include <QAction>
+#include <QKeyEvent>
+#include <QMouseEvent>
 #include "control_lens.h"
 #include <algorithm>
 #include <cmath>
@@ -19,14 +21,16 @@ SurfaceMenu::SurfaceMenu(QWidget *parent) : QMenu(parent) {
     registerSurface(this);
     selectionTimer_.setStep([this](double dt) {
         const auto bounds = [this] {
-            return QRectF(selectionRect_.x(), selectionTop_.value, selectionRect_.width(),
-                          selectionHeight_.value).toAlignedRect().adjusted(-4, -5, 4, 6);
+            return selectionGeometry().toAlignedRect().adjusted(-4, -5, 4, 6);
         };
         const auto previous = bounds();
         bool moving = false;
+        const auto profile = objectName() == "comboOptions" ? Appearance::Motion::selectLens
+                                                             : Appearance::Motion::menuLens;
+        const auto opts = Appearance::options();
         for (auto *spring : {&selectionTop_, &selectionHeight_, &selectionOpacity_}) {
-            spring->advance(dt, Appearance::Motion::menuLens);
-            if (spring->settled() || Appearance::options().reducedMotion) {
+            spring->advance(dt, profile);
+            if (spring->settled() || opts.reducedMotion || opts.highContrast) {
                 spring->value = spring->target;
                 spring->velocity = 0;
             } else {
@@ -38,6 +42,38 @@ SurfaceMenu::SurfaceMenu(QWidget *parent) : QMenu(parent) {
         }
         update(previous.united(bounds()).united(selectionRect_.adjusted(-4,-5,4,6)));
     });
+}
+void SurfaceMenu::mousePressEvent(QMouseEvent *event) {
+    if (objectName() == "comboOptions" &&
+        property("growthSource").toRect().contains(event->globalPosition().toPoint())) {
+        // Clicking the trigger again dismisses this popup. Replaying that
+        // press on the combo box would immediately open a second one.
+        setAttribute(Qt::WA_NoMouseReplay);
+    }
+    QMenu::mousePressEvent(event);
+}
+void SurfaceMenu::keyPressEvent(QKeyEvent *event) {
+    const int key = event->key();
+    if (objectName() != "comboOptions" || event->modifiers() != Qt::NoModifier ||
+        (key != Qt::Key_Home && key != Qt::Key_End &&
+         key != Qt::Key_Up && key != Qt::Key_Down)) {
+        QMenu::keyPressEvent(event);
+        return;
+    }
+    const auto items = actions();
+    const int count = int(items.size());
+    const int step = key == Qt::Key_Home || key == Qt::Key_Down ? 1 : -1;
+    int row = int(items.indexOf(activeAction()));
+    if (key == Qt::Key_Home || key == Qt::Key_End || row < 0) row = step > 0 ? -1 : count;
+    for (int i = 0; i < count; ++i) {
+        row = (row + step + count) % count;
+        auto *item = items.at(row);
+        if (item->isVisible() && item->isEnabled() && !item->isSeparator()) {
+            setActiveAction(item);
+            break;
+        }
+    }
+    event->accept();
 }
 namespace {
 QString keyText(const QAction *a) {
@@ -91,6 +127,7 @@ void SurfaceMenu::syncSelection() {
         !reduced) {
         return;
     }
+    const auto previous = selectionGeometry();
     selectionOpacity_.target = target.isEmpty() ? 0 : 1;
     if (!target.isEmpty()) {
         selectionRect_ = target;
@@ -102,6 +139,8 @@ void SurfaceMenu::syncSelection() {
         selectionTop_.target = target.top();
         selectionHeight_.target = target.height();
     }
+    if (previous != selectionGeometry() && !previous.isEmpty())
+        update(previous.toAlignedRect().adjusted(-4, -5, 4, 6));
     if (reduced) {
         selectionOpacity_.value = selectionOpacity_.target;
         selectionOpacity_.velocity = 0;
@@ -109,6 +148,19 @@ void SurfaceMenu::syncSelection() {
     } else if (!selectionTimer_.isActive()) {
         selectionTimer_.start();
     }
+}
+QRectF SurfaceMenu::selectionGeometry() const {
+    const auto motion = Appearance::options().motion;
+    QRectF row(selectionRect_.left(),
+               std::lerp(selectionTop_.target, selectionTop_.value, motion),
+               selectionRect_.width(), selectionHeight_.value);
+    if (objectName() == "comboOptions" && motion > 0) {
+        const double stretch = std::min(3.5, std::abs(selectionTop_.velocity) * .003) * motion;
+        row.adjust(0, -stretch, 0, stretch);
+        if (row.top() < 4) row.moveTop(4);
+        if (row.bottom() > height() - 4) row.moveBottom(height() - 4);
+    }
+    return row;
 }
 void SurfaceMenu::paintItem(QPainter &p, QAction *action, const QRect &r) {
     if (r.isEmpty()) {
@@ -124,6 +176,7 @@ void SurfaceMenu::paintItem(QPainter &p, QAction *action, const QRect &r) {
         return;
     }
     const bool selected = activeAction() == action && action->isEnabled();
+    const bool selector = objectName() == "comboOptions";
     const bool info = !action->isEnabled() && objectName() == "pinMenu";
     const auto opts = Appearance::options();
     const QColor color(Appearance::Design::ink);
@@ -136,7 +189,7 @@ void SurfaceMenu::paintItem(QPainter &p, QAction *action, const QRect &r) {
         font.setWeight(QFont::DemiBold);
     }
     if (!action->isEnabled() && !info) {
-        p.setOpacity(.57);
+        p.setOpacity(p.opacity() * (selector ? .40 : .57));
     }
     p.setFont(font);
     const int left = r.left() + 11;
@@ -150,13 +203,20 @@ void SurfaceMenu::paintItem(QPainter &p, QAction *action, const QRect &r) {
             tint.fillRect(glyph.rect(), color);
         }
         p.drawPixmap(iconBox, glyph);
-    } else if (action->isCheckable() && action->isChecked()) {
+    } else if (!selector && action->isCheckable() && action->isChecked()) {
         Appearance::icon("check", color).paint(&p, iconBox);
     } else if (info) {
         Appearance::icon(action->text().contains("px") ? "capture" : "settings", muted)
             .paint(&p, iconBox);
     }
     int right = r.right() - 11;
+    if (selector) {
+        if (action->isChecked()) {
+            Appearance::icon("check", QColor(Appearance::Design::focus))
+                .paint(&p, QRect(right - 15, cy - 8, 16, 16));
+        }
+        right -= 23;
+    }
     if (action->menu()) {
         p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         QPainterPath arrow;
@@ -179,7 +239,8 @@ void SurfaceMenu::paintItem(QPainter &p, QAction *action, const QRect &r) {
     }
     p.setFont(font);
     p.setPen(info ? muted : color);
-    const QRect label(left + 28, r.y(), right - left - 27, r.height());
+    const int labelLeft = selector && action->icon().isNull() ? left : left + 28;
+    const QRect label(labelLeft, r.y(), right - labelLeft + 1, r.height());
     const auto text = titleText(action);
     p.drawText(label, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine,
                p.fontMetrics().elidedText(text, Qt::ElideRight, label.width()));
@@ -198,10 +259,7 @@ void SurfaceMenu::paintEvent(QPaintEvent *event) {
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
     drawSurface(p, this);
     if (selectionOpacity_.value > .002 && selectionHeight_.value > 1) {
-        const QRectF row(
-            selectionRect_.left(),
-            std::lerp(selectionTop_.target, selectionTop_.value, Appearance::options().motion),
-            selectionRect_.width(), selectionHeight_.value);
+        const auto row = selectionGeometry();
         const double radius = std::min(row.height() * .5, double(Appearance::menuSelectionRadius));
         const auto opts = Appearance::options();
         const bool solid = opts.highContrast || opts.reducedTransparency;
@@ -233,10 +291,24 @@ void SurfaceMenu::paintEvent(QPaintEvent *event) {
                               Appearance::Rim::Selection);
         p.restore();
     }
+    const auto *effect = dynamic_cast<const EntranceEffect *>(graphicsEffect());
     for (auto *a : actions()) {
-        if (a->isVisible()) {
-            const auto row = rowGeometry(this, a);
-            if (event->region().intersects(row)) paintItem(p, a, row);
+        if (!a->isVisible()) continue;
+        const auto row = rowGeometry(this, a);
+        if (!event->region().intersects(row)) continue;
+        if (effect && effect->isSelector() && effect->progress() < .98) {
+            double distance = row.center().y() / double(std::max(1, height()));
+            if (effect->opensAbove()) distance = 1 - distance;
+            const double t = std::clamp((effect->progress() - .45 - .22 * distance) / .31, 0., 1.);
+            const double reveal = t * t * (3 - 2 * t);
+            if (reveal <= 0) continue;
+            p.save();
+            p.setOpacity(reveal);
+            p.translate(0, (effect->opensAbove() ? 3 : -3) * (1 - reveal));
+            paintItem(p, a, row);
+            p.restore();
+        } else {
+            paintItem(p, a, row);
         }
     }
 }

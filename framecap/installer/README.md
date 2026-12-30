@@ -3,7 +3,7 @@
 Build with Python 3.10 or later and Inno Setup 6.7.3. Start with the clean Windows x64 ZIP for this release. Verify its SHA-256 against the release record before building.
 
 ```powershell
-py -3 framecap/installer/build-setup.py release/v0.5.9.1/Cropo-0.5.9.1-Windows-x64.zip --iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+py -3 framecap/installer/build-setup.py release/v0.5.9.2/Cropo-0.5.9.2-Windows-x64.zip --iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 ```
 
 The builder checks the version and executable digest in `build-info.json`, requires the recording and translation runtimes and rejects user data. It writes the Setup EXE next to the portable ZIP. The English messages ship with Inno Setup. The builder checks the Simplified Chinese translation from [Inno Setup 6.7.3](https://github.com/jrsoftware/issrc/blob/is-6_7_3/Files/Languages/Unofficial/ChineseSimplified.isl) against a pinned digest. Pass `--chinese path/to/ChineseSimplified.isl` for an offline build.

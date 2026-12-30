@@ -1,5 +1,6 @@
 #include "capturestudy.h"
 #include "control_lens.h"
+#include "launchertabs.h"
 #include "liquidcontrols.h"
 #include "pixelblend.h"
 #include <QApplication>
@@ -10,13 +11,26 @@
 #include <QTest>
 
 namespace {
+void sendPointer(QWidget *target, QEvent::Type kind, QPointF point,
+                 Qt::MouseButtons held = Qt::LeftButton) {
+    const auto button = kind == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+    if (kind == QEvent::MouseButtonRelease) held = Qt::NoButton;
+    QMouseEvent event(kind, point, target->mapToGlobal(point), button, held, Qt::NoModifier);
+    QApplication::sendEvent(target, &event);
+}
+
 // Exercise the production hero without registering a global shortcut, reading
 // the desktop, moving the cursor, or starting the screenshot controller.
 struct Hero {
+    QList<int> actions;
     QWidget panel;
     CaptureStudy scene{&panel};
     Hero() {
         Appearance::setOptions({true, false, false});
+        for (int i = 0; i < 4; ++i) {
+            QObject::connect(scene.tabs()->button(i), &QPushButton::clicked, &panel,
+                             [this, i] { actions.append(i); });
+        }
         panel.setAttribute(Qt::WA_DontShowOnScreen);
         panel.setFixedSize(scene.size());
         panel.show();
@@ -42,10 +56,7 @@ struct Hero {
     }
 
     void mouse(QEvent::Type kind, QPointF point) {
-        const auto button = kind == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
-        const auto held = kind == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton;
-        QMouseEvent event(kind, point, scene.mapToGlobal(point), button, held, Qt::NoModifier);
-        QApplication::sendEvent(&scene, &event);
+        sendPointer(&scene, kind, point);
     }
 };
 
@@ -67,98 +78,78 @@ class HolidayTests : public QObject {
   private slots:
     void cleanup() { Appearance::setOptions({}); }
 
-    void rotationPreservesCoverage() {
-        const auto velvet = qRgb(170, 8, 12);
-        const auto fleece = qRgb(224, 221, 218);
+    void blendingPreservesCoverage() {
+        const auto dark = qRgb(170, 8, 12);
+        const auto light = qRgb(224, 221, 218);
         for (unsigned fraction = 0; fraction <= 256; ++fraction) {
-            const QRgb blended = Optics::mixPixels(velvet, fleece, fraction);
+            const QRgb blended = Optics::mixPixels(dark, light, fraction);
             QCOMPARE(qAlpha(blended), 255);
             QCOMPARE(qRed(blended), qRound(170. + 54. * fraction / 256.));
             QCOMPARE(qGreen(blended), qRound(8. + 213. * fraction / 256.));
             QCOMPARE(qBlue(blended), qRound(12. + 206. * fraction / 256.));
         }
-        QCOMPARE(Optics::mixPixels(velvet, 0, 128), qRgba(85,4,6,128));
+        QCOMPARE(Optics::mixPixels(dark, 0, 128), qRgba(85,4,6,128));
     }
 
-    void reducedMotionPreservesHatAndLogo() {
+    void bareLogoAndAboutView() {
         Hero hero;
         const auto first = hero.frame();
         QVERIFY(save(first, "still"));
-        int velvet = 0, graphite = 0;
+        int red = 0, graphite = 0;
         for (int y = 32; y < 253; ++y) {
             for (int x = 205; x < 415; ++x) {
                 const QColor c = first.pixelColor(x * 2, y * 2);
-                if (y < 95 && c.red() > 140 && c.red() > 2 * c.green()) ++velvet;
+                if (c.red() > 140 && c.red() > 2 * c.green()) ++red;
                 if (y > 140 && c.lightness() < 75) ++graphite;
             }
         }
-        QVERIFY(velvet > 650);
+        QCOMPARE(red, 0);
         QVERIFY(graphite > 1500);
-        auto *snow = hero.scene.findChild<QTimer *>("captureSnowfall");
-        QVERIFY(snow);
-        QVERIFY(!snow->isActive());
-        QTest::qWait(130);
-        QVERIFY(first == hero.frame());
+        const QRect mark(230, 88, 160, 150);
+        const auto logo = crop(first, mark);
+        auto hover = [&](QPoint point) {
+            sendPointer(&hero.scene, QEvent::MouseMove, point, Qt::NoButton);
+            return hero.scene.cursor().shape();
+        };
+        const QPoint center(310, 162);
+        QCOMPARE(hover(center), Qt::PointingHandCursor);
+        // Hover only. Pressing this former hat position would start a system move.
+        QCOMPARE(hover({284, 76}), Qt::ArrowCursor);
         hero.scene.setAbout(true);
-        const auto about = hero.frame();
-        QVERIFY(crop(first, {238, 40, 136, 58}) != crop(about, {238, 40, 136, 58}));
-        QVERIFY(!snow->isActive());
+        QCOMPARE(hover(center), Qt::ArrowCursor);
+        QVERIFY(logo != crop(hero.frame(), mark));
+        hero.scene.setAbout(false);
+        QCOMPARE(hover(center), Qt::PointingHandCursor);
+        QTRY_VERIFY_WITH_TIMEOUT(logo == crop(hero.frame(), mark), 1000);
     }
 
-    void snowAndLampsStopWhenHidden() {
+    void noSnowfallOrIdleDecoration() {
         Hero hero;
         Appearance::setOptions({});
-        if (Appearance::options().reducedMotion || Appearance::options().highContrast)
-            QSKIP("System accessibility preferences disable the snow animation");
-        QVERIFY(hero.panel.isActiveWindow());
-        auto *snow = hero.scene.findChild<QTimer *>("captureSnowfall");
-        QVERIFY(snow);
-        QSignalSpy ticks(snow, &QTimer::timeout);
-        const auto start = hero.frame();
-        QVERIFY(snow->isActive());
-        QImage moving;
-        for (int i = 0; i < 6; ++i) {
-            QTest::qWait(55);
-            moving = hero.frame();
-        }
-        QVERIFY(save(moving, "snow"));
-        QVERIFY(ticks.size() >= 3);
-        const QRect field(18, 90, 185, 174);
-        // Sample the amber bulb over the opaque cuff, not snow behind it.
-        const QRect lamps(287, 113, 9, 9);
-        QVERIFY(crop(start, field) != crop(moving, field));
-        QVERIFY(crop(start, lamps) != crop(moving, lamps));
-        QVERIFY(crop(start, {0, 290, 620, 140}) == crop(moving, {0, 290, 620, 140}));
-        hero.scene.setAbout(true);
-        hero.frame();
-        QVERIFY(!snow->isActive());
-        hero.scene.setAbout(false);
-        hero.frame();
-        QVERIFY(snow->isActive());
         hero.panel.hide();
-        QVERIFY(!snow->isActive());
-        const auto count = ticks.size();
-        QTest::qWait(140);
-        QCOMPARE(ticks.size(), count);
+        hero.panel.show();
+        const QRect field(18, 90, 166, 174);
+        const auto start = crop(hero.frame(), field);
+        QVERIFY(!hero.panel.findChild<QTimer *>("captureSnowfall"));
+        QTest::qWait(130);
+        QVERIFY(start == crop(hero.frame(), field));
+        QVERIFY(!hero.panel.findChild<QTimer *>("captureSnowfall"));
     }
 
     void tapAndDrag() {
         Hero hero;
         const auto initial = hero.frame();
         QSignalSpy clicks(&hero.scene, &CaptureStudy::activated);
-        // The crown protrudes above the original rectangular hit area.
-        for (auto point : {QPoint(310, 175), QPoint(284, 76)}) {
-            hero.mouse(QEvent::MouseButtonPress, point);
-            hero.mouse(QEvent::MouseButtonRelease, point);
-        }
-        QCOMPARE(clicks.size(), 2);
+        hero.mouse(QEvent::MouseButtonPress, {310, 175});
+        hero.mouse(QEvent::MouseButtonRelease, {310, 175});
+        QCOMPARE(clicks.size(), 1);
         hero.mouse(QEvent::MouseButtonPress, {310, 175});
         hero.mouse(QEvent::MouseMove, {372, 155});
         const auto spin = hero.frame();
         QVERIFY(save(spin, "drag"));
         QVERIFY(crop(initial, {245, 145, 130, 90}) != crop(spin, {245, 145, 130, 90}));
         hero.mouse(QEvent::MouseButtonRelease, {450, 181});
-        QCOMPARE(clicks.size(), 2);
+        QCOMPARE(clicks.size(), 1);
     }
 
     void interruptedDragRestoresCursor() {
@@ -173,9 +164,7 @@ class HolidayTests : public QObject {
             QCOMPARE(hero.scene.cursor().shape(), Qt::ClosedHandCursor);
         };
         drag();
-        QMouseEvent idle(QEvent::MouseMove, center, hero.scene.mapToGlobal(center),
-                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
-        QApplication::sendEvent(&hero.scene, &idle);
+        sendPointer(&hero.scene, QEvent::MouseMove, center, Qt::NoButton);
         QCOMPARE(hero.scene.cursor().shape(), Qt::PointingHandCursor);
         hero.mouse(QEvent::MouseButtonRelease, center);
         drag();
@@ -192,15 +181,83 @@ class HolidayTests : public QObject {
         QCOMPARE(clicks.size(), 0);
     }
 
+    void tabsOnlyActivateTheReleaseTarget() {
+        Hero hero;
+        Appearance::setOptions({});
+        auto *tabs = hero.scene.tabs();
+        auto *first = tabs->button(0);
+        // An implicit mouse grab keeps the first button as the event receiver.
+        const auto point = [&](int i) {
+            return first->mapFrom(tabs, tabs->button(i)->geometry().center());
+        };
+        const auto drag = [&](QPoint destination) {
+            sendPointer(first, QEvent::MouseButtonPress, point(0));
+            sendPointer(first, QEvent::MouseMove, destination);
+        };
+        const auto release = [&](QPoint destination) {
+            sendPointer(first, QEvent::MouseButtonRelease, destination);
+        };
+        const auto initial = crop(hero.frame(), tabs->geometry());
+        drag(point(3));
+        QVERIFY(hero.actions.isEmpty());
+        release(point(3));
+        QCOMPARE(hero.actions, QList<int>{3});
+        QVERIFY(tabs->button(3)->hasFocus());
+        QTRY_VERIFY_WITH_TIMEOUT(initial != crop(hero.frame(), tabs->geometry()), 1000);
+        hero.actions.clear();
+
+        tabs->button(1)->setEnabled(false);
+        drag(point(1));
+        release(point(1));
+        const QPoint outside = point(3) + QPoint(180, 0);
+        drag(outside);
+        release(outside);
+        QVERIFY(hero.actions.isEmpty());
+
+        drag(point(3));
+        QTest::keyClick(first, Qt::Key_Escape);
+        release(point(3));
+        QVERIFY(hero.actions.isEmpty());
+        drag(point(3));
+        QEvent lost(QEvent::UngrabMouse);
+        QApplication::sendEvent(first, &lost);
+        release(point(3));
+        QVERIFY(hero.actions.isEmpty());
+        drag(point(3));
+        sendPointer(first, QEvent::MouseMove, point(2), Qt::NoButton);
+        release(point(3));
+        QVERIFY(hero.actions.isEmpty());
+
+        // Cancellation must leave the next gesture usable, even on a quick reversal.
+        drag(point(3));
+        release(point(2));
+        QCOMPARE(hero.actions, QList<int>{2});
+        QVERIFY(tabs->button(2)->hasFocus());
+    }
+
+    void tabsArrowKeysMoveFocusAndReturnCommits() {
+        Hero hero;
+        auto *tabs = hero.scene.tabs();
+        tabs->button(1)->setEnabled(false);
+        tabs->button(0)->setFocus(Qt::TabFocusReason);
+        QVERIFY(tabs->button(0)->hasFocus());
+        QTest::keyClick(tabs->button(0), Qt::Key_Right);
+        QVERIFY(tabs->button(2)->hasFocus());
+        QTest::keyClick(tabs->button(2), Qt::Key_Left);
+        QVERIFY(tabs->button(0)->hasFocus());
+        QTest::keyClick(tabs->button(0), Qt::Key_Left);
+        QVERIFY(tabs->button(3)->hasFocus());
+        QVERIFY(hero.actions.isEmpty());
+        QTest::keyClick(tabs->button(3), Qt::Key_Return);
+        QCOMPARE(hero.actions, QList<int>{3});
+    }
+
     void releaseWinsOverStaleSwitchVelocity() {
         Hero hero;
         LiquidSwitch toggle("Test", &hero.panel);
         toggle.show();
         auto mouse = [&](QEvent::Type kind, int x, Qt::MouseButtons held) {
-            const auto button = kind == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
-            const QPoint point(x, 23);
-            QMouseEvent event(kind, point, toggle.mapToGlobal(point), button, held, Qt::NoModifier);
-            QApplication::sendEvent(&toggle, &event);
+            sendPointer(&toggle, kind, QPoint(x, 23), held);
         };
         mouse(QEvent::MouseButtonPress, 32, Qt::LeftButton);
         mouse(QEvent::MouseMove, 56, Qt::LeftButton);
